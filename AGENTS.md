@@ -1,8 +1,8 @@
 # mini-system-monitor-rs Local Constitution
 
-このファイルは、このリポジトリ配下における Codex の局所 `AGENTS.md` であり、本スコープ内の実行条件を定義する SSOT である。
+このファイルは、このリポジトリ配下における Codex と Claude Code が共用する局所 `AGENTS.md` であり、本スコープ内の実行条件を定義する SSOT である。
 本書は助言集ではなく、既定動作、禁止事項、優先順位、ツール選択、検証条件を拘束する運用契約として扱う。
-上位の `AGENTS.md`、システム指示、開発者指示、ユーザーの明示要求と競合する場合は、Codex の優先順位規則に従う。
+上位の `AGENTS.md`、システム指示、開発者指示、ユーザーの明示要求と競合する場合は、作業中のホストエージェントの優先順位規則に従う。
 より深い階層に別の `AGENTS.md` が存在する場合、そのスコープではより局所のファイルを優先する。
 
 ## Scope
@@ -29,7 +29,7 @@
 
 ## Installation
 
-- Codex は repo root の本書を読み、ユーザーがインストールを明示した場合だけ `Scripts/install-app.sh --destination "/Applications/Mini System Monitor.app"` を使う。
+- 作業中のホストエージェントは repo root の本書を読み、ユーザーがインストールを明示した場合だけ `Scripts/install-app.sh --destination "/Applications/Mini System Monitor.app"` を使う。
 - インストール後の通常runtimeは指定した `.app` bundle内のnative executableを直接起動する。インストーラーによるCargo buildはinstallation時のconstructionであり、アプリ起動時には実行しない。
 - インストール前に `cargo fetch --locked` を完了する。置換対象の `.app` に含まれる `mini-system-monitor-rs` が実行中の場合は停止し、ユーザーへ終了を求める。
 - 初回インストールでは既存の宛先がないことを要求する。既存アプリの置換は、ユーザーがその置換を明示した場合だけ `--replace` を付ける。
