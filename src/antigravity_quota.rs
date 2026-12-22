@@ -1,10 +1,10 @@
 //! Antigravity quota polling via the official `agy usage --json` CLI.
 //!
 //! Uses only the unmodified `agy` CLI (permitted under Google Antigravity's
-//! Terms of Service). Extracts only the third-party (`Claude and GPT models`)
-//! 5-hour and weekly quota windows. Refresh timing uses activity detection,
-//! reset-boundary detection, manual cooldown, and failure backoff so no network
-//! polling occurs while idle.
+//! Terms of Service). Captures both the `Gemini Models` and third-party
+//! (`Claude and GPT models`) 5-hour and weekly quota windows. Refresh timing
+//! uses activity detection, reset-boundary detection, manual cooldown, and
+//! failure backoff so no network polling occurs while idle.
 
 use crate::antigravity_usage::{ActivitySnapshot, has_new_activity};
 use crate::codex_usage::{CodexUsageStatus, QuotaBucket, QuotaWindow, format_reset_countdown};
@@ -45,19 +45,18 @@ pub enum AutoRefreshReason {
     Activity,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct AntigravityQuota {
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct AntigravityQuotaGroup {
     pub five_hour_remaining: Option<u8>,
     pub five_hour_resets_at: Option<i64>,
     pub weekly_remaining: Option<u8>,
     pub weekly_resets_at: Option<i64>,
-    pub fetched_at: i64,
 }
 
-impl AntigravityQuota {
-    pub fn bucket_at(&self, now_secs: i64) -> QuotaBucket {
+impl AntigravityQuotaGroup {
+    pub fn bucket_at(&self, title: &str, now_secs: i64) -> QuotaBucket {
         QuotaBucket {
-            title: "Claude / GPT".to_owned(),
+            title: title.to_owned(),
             five_hour: QuotaWindow {
                 label: "5h",
                 remaining_percent: self.five_hour_remaining,
@@ -75,13 +74,42 @@ impl AntigravityQuota {
         }
     }
 
+    fn reset_timestamps(&self) -> [Option<i64>; 2] {
+        [self.five_hour_resets_at, self.weekly_resets_at]
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct AntigravityQuota {
+    #[serde(default)]
+    pub gemini: Option<AntigravityQuotaGroup>,
+    #[serde(default)]
+    pub third_party: Option<AntigravityQuotaGroup>,
+    pub fetched_at: i64,
+}
+
+impl AntigravityQuota {
+    /// Primary bucket shown in the compact main card: Gemini first, falling
+    /// back to Claude / GPT if Gemini is absent.
+    pub fn primary_bucket_at(&self, now_secs: i64) -> Option<QuotaBucket> {
+        if let Some(gemini) = &self.gemini {
+            Some(gemini.bucket_at("Gemini", now_secs))
+        } else {
+            self.third_party
+                .as_ref()
+                .map(|tp| tp.bucket_at("Claude / GPT", now_secs))
+        }
+    }
+
     pub fn is_stale(&self, now_secs: i64) -> bool {
         now_secs.saturating_sub(self.fetched_at) >= AUTO_MIN_INTERVAL_SECS
     }
 
     pub fn has_crossed_reset_boundary(&self, now_secs: i64) -> bool {
-        [self.five_hour_resets_at, self.weekly_resets_at]
-            .into_iter()
+        self.gemini
+            .iter()
+            .chain(self.third_party.iter())
+            .flat_map(AntigravityQuotaGroup::reset_timestamps)
             .flatten()
             .any(|reset_at| {
                 self.fetched_at < reset_at && now_secs >= reset_at.saturating_add(RESET_GRACE_SECS)
@@ -132,7 +160,10 @@ impl Default for AntigravityQuotaPoller {
 
 impl AntigravityQuotaPoller {
     pub fn new(cache_path: Option<PathBuf>) -> Self {
-        let cached = cache_path.as_deref().and_then(load_cache);
+        let cached = cache_path
+            .as_deref()
+            .and_then(load_cache)
+            .filter(|quota| quota.gemini.is_some() || quota.third_party.is_some());
         Self {
             cache_path,
             cached,
@@ -466,6 +497,29 @@ struct AgyQuotaBucket {
     reset_time: Option<String>,
 }
 
+fn parse_group_buckets(buckets: &[AgyQuotaBucket]) -> AntigravityQuotaGroup {
+    let mut group = AntigravityQuotaGroup::default();
+    for bucket in buckets {
+        let percent = bucket
+            .remaining_fraction
+            .filter(|value| value.is_finite())
+            .map(|value| (value.clamp(0.0, 1.0) * 100.0).round() as u8);
+        let resets_at = bucket.reset_time.as_deref().and_then(timestamp_secs);
+        match bucket.window.as_str() {
+            "5h" => {
+                group.five_hour_remaining = percent;
+                group.five_hour_resets_at = resets_at;
+            }
+            "weekly" => {
+                group.weekly_remaining = percent;
+                group.weekly_resets_at = resets_at;
+            }
+            _ => {}
+        }
+    }
+    group
+}
+
 pub fn parse_agy_usage_json(raw_stdout: &str, fetched_at: i64) -> Result<AntigravityQuota, String> {
     let trimmed = raw_stdout.trim();
     let start = trimmed
@@ -492,6 +546,17 @@ pub fn parse_agy_usage_json(raw_stdout: &str, fetched_at: i64) -> Result<Antigra
         .map(|data| data.groups)
         .ok_or_else(|| "agy usage JSON missing command.data.groups".to_owned())?;
 
+    let gemini = groups
+        .iter()
+        .find(|group| {
+            group.name == "Gemini Models"
+                || group
+                    .buckets
+                    .iter()
+                    .any(|bucket| bucket.id.starts_with("gemini-"))
+        })
+        .map(|group| parse_group_buckets(&group.buckets));
+
     let third_party = groups
         .iter()
         .find(|group| {
@@ -501,37 +566,15 @@ pub fn parse_agy_usage_json(raw_stdout: &str, fetched_at: i64) -> Result<Antigra
                     .iter()
                     .any(|bucket| bucket.id.starts_with("3p-"))
         })
-        .ok_or_else(|| "Claude / GPT quota group missing".to_owned())?;
+        .map(|group| parse_group_buckets(&group.buckets));
 
-    let mut five_hour_remaining = None;
-    let mut five_hour_resets_at = None;
-    let mut weekly_remaining = None;
-    let mut weekly_resets_at = None;
-
-    for bucket in &third_party.buckets {
-        let percent = bucket
-            .remaining_fraction
-            .filter(|value| value.is_finite())
-            .map(|value| (value.clamp(0.0, 1.0) * 100.0).round() as u8);
-        let resets_at = bucket.reset_time.as_deref().and_then(timestamp_secs);
-        match bucket.window.as_str() {
-            "5h" => {
-                five_hour_remaining = percent;
-                five_hour_resets_at = resets_at;
-            }
-            "weekly" => {
-                weekly_remaining = percent;
-                weekly_resets_at = resets_at;
-            }
-            _ => {}
-        }
+    if gemini.is_none() && third_party.is_none() {
+        return Err("Antigravity quota groups missing".to_owned());
     }
 
     Ok(AntigravityQuota {
-        five_hour_remaining,
-        five_hour_resets_at,
-        weekly_remaining,
-        weekly_resets_at,
+        gemini,
+        third_party,
         fetched_at,
     })
 }
@@ -542,29 +585,55 @@ mod tests {
 
     const SAMPLE_JSON: &str = r#"
 Fetching usage...
-{"conversation_id":"","status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-weekly","window":"weekly","remaining_fraction":0.654,"reset_time":"2026-12-27T00:44:45Z"},{"id":"gemini-5h","window":"5h","remaining_fraction":0.998,"reset_time":"2026-12-22T13:08:27Z"}]},{"name":"Claude and GPT models","buckets":[{"id":"3p-weekly","window":"weekly","remaining_fraction":0.66213,"reset_time":"2026-12-29T00:30:36Z"},{"id":"3p-5h","window":"5h","remaining_fraction":1}]}]}}}
+{"conversation_id":"","status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-weekly","window":"weekly","remaining_fraction":0.59462,"reset_time":"2026-12-27T00:44:45Z"},{"id":"gemini-5h","window":"5h","remaining_fraction":0.8049,"reset_time":"2026-12-22T20:27:27Z"}]},{"name":"Claude and GPT models","buckets":[{"id":"3p-weekly","window":"weekly","remaining_fraction":0.66213,"reset_time":"2026-12-29T00:30:36Z"},{"id":"3p-5h","window":"5h","remaining_fraction":1}]}]}}}
 "#;
 
     #[test]
-    fn extracts_only_third_party_quota_buckets() {
+    fn extracts_both_gemini_and_third_party_quota_buckets() {
         let quota = parse_agy_usage_json(SAMPLE_JSON, 1_797_926_000).unwrap();
-        assert_eq!(quota.five_hour_remaining, Some(100));
-        assert_eq!(quota.five_hour_resets_at, None);
-        assert_eq!(quota.weekly_remaining, Some(66));
+        let gemini = quota.gemini.as_ref().expect("gemini quota");
+        assert_eq!(gemini.five_hour_remaining, Some(80));
         assert_eq!(
-            quota.weekly_resets_at,
+            gemini.five_hour_resets_at,
+            timestamp_secs("2026-12-22T20:27:27Z")
+        );
+        assert_eq!(gemini.weekly_remaining, Some(59));
+        assert_eq!(
+            gemini.weekly_resets_at,
+            timestamp_secs("2026-12-27T00:44:45Z")
+        );
+
+        let third_party = quota.third_party.as_ref().expect("third party quota");
+        assert_eq!(third_party.five_hour_remaining, Some(100));
+        assert_eq!(third_party.five_hour_resets_at, None);
+        assert_eq!(third_party.weekly_remaining, Some(66));
+        assert_eq!(
+            third_party.weekly_resets_at,
             timestamp_secs("2026-12-29T00:30:36Z")
         );
+
+        let primary = quota.primary_bucket_at(1_797_926_000).unwrap();
+        assert_eq!(primary.title, "Gemini");
+        assert_eq!(primary.five_hour.remaining_percent, Some(80));
+        assert_eq!(primary.weekly.remaining_percent, Some(59));
     }
 
     #[test]
     fn auto_refresh_decision_matches_usage_pane_timing() {
         let mut poller = AntigravityQuotaPoller::new(None);
         poller.cached = Some(AntigravityQuota {
-            five_hour_remaining: Some(100),
-            five_hour_resets_at: Some(2_000),
-            weekly_remaining: Some(66),
-            weekly_resets_at: Some(10_000),
+            gemini: Some(AntigravityQuotaGroup {
+                five_hour_remaining: Some(80),
+                five_hour_resets_at: Some(2_000),
+                weekly_remaining: Some(59),
+                weekly_resets_at: Some(10_000),
+            }),
+            third_party: Some(AntigravityQuotaGroup {
+                five_hour_remaining: Some(100),
+                five_hour_resets_at: None,
+                weekly_remaining: Some(66),
+                weekly_resets_at: Some(12_000),
+            }),
             fetched_at: 1_000,
         });
 
@@ -610,10 +679,13 @@ Fetching usage...
 
         let mut poller = AntigravityQuotaPoller::new(None);
         poller.cached = Some(AntigravityQuota {
-            five_hour_remaining: Some(80),
-            five_hour_resets_at: None,
-            weekly_remaining: Some(60),
-            weekly_resets_at: None,
+            gemini: Some(AntigravityQuotaGroup {
+                five_hour_remaining: Some(80),
+                five_hour_resets_at: None,
+                weekly_remaining: Some(60),
+                weekly_resets_at: None,
+            }),
+            third_party: None,
             fetched_at: 1_000,
         });
         poller.last_attempt_secs = 1_000;

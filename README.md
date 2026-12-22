@@ -54,8 +54,10 @@ terminal, the terminal is in front, so pin the view you want instead.
 
 ### Antigravity usage
 
-- Third-party (`Claude / GPT`) 5-hour and weekly remaining quota and reset time
-  (Gemini 5-hour/weekly quota buckets are intentionally omitted)
+- Gemini 5-hour and weekly remaining quota and reset time on the main card (and
+  compact mode's third column)
+- Both Gemini and third-party (`Claude / GPT`) 5-hour and weekly quotas with
+  reset countdowns and local timestamps in the Antigravity details window
 - Offline 10-second aggregation of local Antigravity App and CLI logs for
   rolling 60-minute and latest-session token totals, cache hit rates, and
   read/new input breakdown
@@ -279,12 +281,13 @@ a Claude Code mod that shows the cache rate above the prompt (see
 
 ## Antigravity quota and usage records
 
-### Quota (third-party pool in AGY)
+### Quota (Gemini and third-party pools)
 
 Remaining quota is fetched exclusively through the unmodified official `agy` CLI
 (`agy usage --json`). The app never extracts OAuth tokens or calls undocumented
-Antigravity endpoints. Only the `Claude and GPT models` (third-party) 5-hour and
-weekly windows are displayed.
+Antigravity endpoints. Both `Gemini Models` and `Claude and GPT models`
+(third-party) 5-hour and weekly windows are fetched; the main card displays the
+Gemini pool and the details window displays both.
 
 - The latest fetched quota is cached atomically at
   `~/Library/Application Support/mini-system-monitor-rs/antigravity-quota-cache.json`

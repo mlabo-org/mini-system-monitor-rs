@@ -35,7 +35,8 @@
 
 ### Antigravityの利用状況
 
-- AGY内3P枠（`Claude / GPT`）の5時間枠・週間枠残量とリセット時刻（Gemini枠の5時間・週間クォータは非表示）
+- Gemini枠の5時間枠・週間枠残量とリセット時刻をメインカードに表示（コンパクト表示も同枠を表示）
+- Antigravity詳細ウィンドウでは、Gemini枠とAGY内3P枠（`Claude / GPT`）の両方の5時間枠・週間枠残量とリセット日時を表示
 - このMacのAntigravity App / CLIローカルログから集計した直近60分・最新セッションのトークン合計、キャッシュ率と読込／新規入力内訳
 - 最新セッションのコンテキスト使用率（1M上限基準）とモデル名、上位4モデルの利用内訳
 - 最新セッション作業ディレクトリのGitブランチ・変更件数・ahead/behind
@@ -183,9 +184,9 @@ Claude表示は、`CLAUDE_CONFIG_DIR`（未指定時は `~/.claude`）の `proje
 
 ## Antigravityの残量と利用記録
 
-### 残量（AGY内 3P枠）
+### 残量（Gemini枠・AGY内 3P枠）
 
-残量は改変なしの公式 `agy` CLI（`agy usage --json`）だけを使って取得します。OAuthトークンの抽出や非公開APIへの直接アクセスは行いません。取得したクォータのうち、`Claude and GPT models`（AGY内3P枠）の5時間枠・週間枠のみ表示します。
+残量は改変なしの公式 `agy` CLI（`agy usage --json`）だけを使って取得します。OAuthトークンの抽出や非公開APIへの直接アクセスは行いません。`Gemini Models` と `Claude and GPT models`（AGY内3P枠）の両方の5時間枠・週間枠を取得し、メインカードにはGemini枠を、詳細ウィンドウには両方を表示します。
 
 - 取得値は `~/Library/Application Support/mini-system-monitor-rs/antigravity-quota-cache.json` に保存し、起動直後から前回値を表示します。
 - 放置中の定期ポーリングは行いません。初回キャッシュ未取得・失効時、ローカルログで会話の進捗を検知したとき（最短2分間隔）、リセット時刻＋15秒を通過したとき（最短30秒間隔）、または手動「更新」／「クォータ更新」を押したとき（10秒クールダウン）のみ `agy usage --json` を実行します。

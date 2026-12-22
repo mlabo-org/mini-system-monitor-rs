@@ -49,8 +49,8 @@ const COMPACT_MIN_WINDOW_SIZE: [f32; 2] = [430.0, 196.0];
 const FRONTMOST_POLL_INTERVAL: Duration = Duration::from_millis(500);
 const CODEX_WINDOW_SIZE: [f32; 2] = [640.0, 820.0];
 const CODEX_MIN_WINDOW_SIZE: [f32; 2] = [560.0, 640.0];
-const AGY_WINDOW_SIZE: [f32; 2] = [440.0, 690.0];
-const AGY_MIN_WINDOW_SIZE: [f32; 2] = [380.0, 520.0];
+const AGY_WINDOW_SIZE: [f32; 2] = [440.0, 860.0];
+const AGY_MIN_WINDOW_SIZE: [f32; 2] = [380.0, 560.0];
 const CODEX_WINDOW_GAP: f32 = 12.0;
 const CODEX_SCREEN_MARGIN: f32 = 8.0;
 const CODEX_WINDOW_CHROME_ESTIMATE: [f32; 2] = [0.0, 40.0];
@@ -1943,7 +1943,7 @@ fn draw_compact_card(
         let bucket = antigravity_quota
             .content
             .as_ref()
-            .map(|quota| quota.bucket_at(unix_now_seconds()));
+            .and_then(|quota| quota.primary_bucket_at(unix_now_seconds()));
         let ctx_suffix = antigravity_usage
             .and_then(|usage| usage.latest_session.as_ref())
             .map(|session| format!(" · Ctx {}%", session.context_percent()))
@@ -1971,14 +1971,14 @@ fn draw_compact_card(
                     }
                     (None, Language::Japanese) => {
                         if ctx_suffix.is_empty() {
-                            "3P枠 --".to_owned()
+                            "Gemini --".to_owned()
                         } else {
                             ctx_suffix.trim_start_matches(" · ").to_owned()
                         }
                     }
                     (None, Language::English) => {
                         if ctx_suffix.is_empty() {
-                            "3P --".to_owned()
+                            "Gemini --".to_owned()
                         } else {
                             ctx_suffix.trim_start_matches(" · ").to_owned()
                         }
@@ -2564,7 +2564,7 @@ fn draw_antigravity_usage_card(
     let bucket = quota
         .content
         .as_ref()
-        .map(|content| content.bucket_at(unix_now_seconds()));
+        .and_then(|content| content.primary_bucket_at(unix_now_seconds()));
     ui.scope_builder(egui::UiBuilder::new().max_rect(content_rect), |ui| {
         ui.set_clip_rect(content_rect);
         ui.set_width(content_rect.width());
@@ -2572,7 +2572,7 @@ fn draw_antigravity_usage_card(
             draw_quota_section(
                 &mut columns[0],
                 bucket.as_ref(),
-                "Claude / GPT",
+                "Gemini",
                 Some(match language {
                     Language::Japanese => "未取得",
                     Language::English => "Unavailable",
@@ -2611,10 +2611,10 @@ fn draw_antigravity_usage_card(
             ui.label(RichText::new(status_text).size(10.5).color(status_fg))
                 .on_hover_text(match language {
                     Language::Japanese => {
-                        "公式 agy CLI（agy usage --json）から AGY 内 3P 枠（Claude / GPT）のみ取得します。\n会話が進んだとき（最短2分間隔）・リセット時刻通過後・手動更新時のみ実行し、放置時は通信しません。"
+                        "公式 agy CLI（agy usage --json）から Gemini 枠と AGY 内 3P 枠（Claude / GPT）を取得します（詳細ウィンドウで両方表示）。\n会話が進んだとき（最短2分間隔）・リセット時刻通過後・手動更新時のみ実行し、放置時は通信しません。"
                     }
                     Language::English => {
-                        "Reads the AGY 3P (Claude / GPT) quota via the official agy CLI (agy usage --json).\nRuns only on new conversation activity (min 2m gap), after a reset boundary, or on manual refresh; no polling while idle."
+                        "Reads Gemini and AGY 3P (Claude / GPT) quotas via the official agy CLI (agy usage --json); both appear in the Details window.\nRuns only on new conversation activity (min 2m gap), after a reset boundary, or on manual refresh; no polling while idle."
                     }
                 });
 
@@ -3255,47 +3255,89 @@ fn draw_antigravity_quota_panel(
 
         let now = unix_now_seconds();
         if let Some(content) = &quota.content {
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("Claude / GPT")
-                        .size(12.5)
-                        .strong()
-                        .color(palette.text_main),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let mut drew_group = false;
+            if let Some(gemini) = &content.gemini {
+                ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new(match language {
-                            Language::Japanese => "AGY内 3P枠",
-                            Language::English => "3P in AGY",
-                        })
-                        .size(10.0)
-                        .color(palette.text_muted),
+                        RichText::new("Gemini")
+                            .size(12.5)
+                            .strong()
+                            .color(palette.text_main),
                     );
                 });
-            });
-            ui.add_space(4.0);
-            draw_antigravity_quota_bar_row(
-                ui,
-                "5h",
-                content.five_hour_remaining,
-                content.five_hour_resets_at,
-                now,
-                language,
-                palette,
-            );
-            ui.add_space(6.0);
-            draw_antigravity_quota_bar_row(
-                ui,
-                match language {
-                    Language::Japanese => "週",
-                    Language::English => "Week",
-                },
-                content.weekly_remaining,
-                content.weekly_resets_at,
-                now,
-                language,
-                palette,
-            );
+                ui.add_space(4.0);
+                draw_antigravity_quota_bar_row(
+                    ui,
+                    "5h",
+                    gemini.five_hour_remaining,
+                    gemini.five_hour_resets_at,
+                    now,
+                    language,
+                    palette,
+                );
+                ui.add_space(6.0);
+                draw_antigravity_quota_bar_row(
+                    ui,
+                    match language {
+                        Language::Japanese => "週",
+                        Language::English => "Week",
+                    },
+                    gemini.weekly_remaining,
+                    gemini.weekly_resets_at,
+                    now,
+                    language,
+                    palette,
+                );
+                drew_group = true;
+            }
+            if let Some(third_party) = &content.third_party {
+                if drew_group {
+                    ui.add_space(6.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+                }
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Claude / GPT")
+                            .size(12.5)
+                            .strong()
+                            .color(palette.text_main),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(match language {
+                                Language::Japanese => "AGY内 3P枠",
+                                Language::English => "3P in AGY",
+                            })
+                            .size(10.0)
+                            .color(palette.text_muted),
+                        );
+                    });
+                });
+                ui.add_space(4.0);
+                draw_antigravity_quota_bar_row(
+                    ui,
+                    "5h",
+                    third_party.five_hour_remaining,
+                    third_party.five_hour_resets_at,
+                    now,
+                    language,
+                    palette,
+                );
+                ui.add_space(6.0);
+                draw_antigravity_quota_bar_row(
+                    ui,
+                    match language {
+                        Language::Japanese => "週",
+                        Language::English => "Week",
+                    },
+                    third_party.weekly_remaining,
+                    third_party.weekly_resets_at,
+                    now,
+                    language,
+                    palette,
+                );
+            }
         } else {
             ui.label(
                 RichText::new(match (quota.refreshing, language) {
