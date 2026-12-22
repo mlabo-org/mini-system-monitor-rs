@@ -3,18 +3,21 @@
 [English](README.md) | [日本語](README.ja.md)
 
 Native macOS system monitor written in Rust with `eframe/egui`. It combines
-local CPU and memory metrics with Codex and Claude Code usage in a compact
-desktop window, plus Codex service-tier controls and RESET credit management.
-The usage card follows whichever of the ChatGPT/Codex or Claude apps is in
-front, or can be pinned to either one.
+local CPU and memory metrics with Codex, Claude Code, and Google Antigravity
+usage in a compact desktop window, plus Codex service-tier controls, RESET
+credit management, and an Antigravity details window.
+The usage card follows whichever of the ChatGPT/Codex, Claude, or Antigravity
+apps is in front, or can be pinned to any one of them.
 
 ## Project status
 
 This is an independent, unofficial utility and is not affiliated with or
-endorsed by OpenAI or Anthropic. Its Codex integration depends on the local
-`codex app-server` interface, and its Claude integration reads local Claude Code
-transcript files and an undocumented Anthropic usage endpoint; either may need
-updates when those tools change.
+endorsed by OpenAI, Anthropic, or Google. Its Codex integration depends on the
+local `codex app-server` interface, its Claude integration reads local Claude
+Code transcript files and an undocumented Anthropic usage endpoint, and its
+Antigravity integration reads local transcript logs and invokes the official
+`agy` CLI (`agy usage --json`); any of these may need updates when those tools
+change.
 
 ## Features
 
@@ -33,17 +36,33 @@ persisted.
 The display mode can be toggled from the monitor surface and starts in full mode
 on each launch.
 
-### Codex and Claude views
+### Codex, Claude, and Antigravity views
 
-- `View: Auto / Codex / Claude` switch below the usage card
-- Auto follows the frontmost app: ChatGPT/Codex shows Codex, Claude shows Claude
+- `View: Auto / Codex / Claude / AGY` switch below the usage card
+- Auto follows the frontmost app: ChatGPT/Codex shows Codex, Claude shows
+  Claude, and Antigravity (`com.google.antigravity`) shows AGY
 - Other apps (such as a terminal) and the monitor itself keep the previous view
-- The current view is shown next to the switch as detected or pinned
+- The current view is shown next to the switch as auto or pinned
 - The compact mode's third column follows the same view
+- Whenever the active assistant changes (via frontmost auto-detection or manual
+  selection), any open companion window belonging to another assistant (Codex
+  controls or Antigravity details) closes automatically
 
 Detection reads only the frontmost app's bundle identifier every 0.5 seconds and
-needs no Accessibility permission. When you use `claude` or `codex` in a
+needs no Accessibility permission. When you use `claude`, `codex`, or `agy` in a
 terminal, the terminal is in front, so pin the view you want instead.
+
+### Antigravity usage
+
+- Third-party (`Claude / GPT`) 5-hour and weekly remaining quota and reset time
+  (Gemini 5-hour/weekly quota buckets are intentionally omitted)
+- Offline 10-second aggregation of local Antigravity App and CLI logs for
+  rolling 60-minute and latest-session token totals, cache hit rates, and
+  read/new input breakdown
+- Latest-session context utilization (against a 1M baseline), active model name,
+  top-4 model usage breakdown, and active workspace Git status
+- A separate, resizable Antigravity details window with manual quota refresh and
+  quick links to Gemini API billing, usage, and spend limits
 
 ### Claude Code usage
 
@@ -121,6 +140,13 @@ the screenshots below show example states.
 ### Codex controls
 
 <img src="docs/images/codex-controls-dark-en.png" alt="Codex controls window in English with the dark theme" width="520">
+
+### Antigravity view and details
+
+<p>
+  <img src="docs/images/antigravity-usage-dark-ja.png" alt="Antigravity view in Japanese with the dark theme" width="360">
+  <img src="docs/images/antigravity-details-dark-ja.png" alt="Antigravity details window in Japanese with the dark theme" width="340">
+</p>
 
 ## Codex connection
 
@@ -251,6 +277,40 @@ a Claude Code mod that shows the cache rate above the prompt (see
   that ID.
 - Invalid arguments print the usage to standard error and exit with code 2.
 
+## Antigravity quota and usage records
+
+### Quota (third-party pool in AGY)
+
+Remaining quota is fetched exclusively through the unmodified official `agy` CLI
+(`agy usage --json`). The app never extracts OAuth tokens or calls undocumented
+Antigravity endpoints. Only the `Claude and GPT models` (third-party) 5-hour and
+weekly windows are displayed.
+
+- The latest fetched quota is cached atomically at
+  `~/Library/Application Support/mini-system-monitor-rs/antigravity-quota-cache.json`
+  for instant display on startup.
+- No network polling occurs while idle. `agy usage --json` runs only when the
+  initial cache is missing/stale, when local transcripts record new conversation
+  activity (minimum 2-minute interval), after a reset boundary passes (`+15s`
+  grace, minimum 30-second gap), or on manual refresh (`10s` cooldown).
+- Consecutive automatic failures back off (`60s -> 120s -> 300s -> 600s`) while
+  retaining the last good quota.
+
+### Local usage records
+
+The Antigravity view scans local transcripts at
+`~/.gemini/antigravity/brain/*/.system_generated/logs/transcript.jsonl` and
+`~/.gemini/antigravity-cli/brain/*/.system_generated/logs/transcript.jsonl`
+every 10 seconds with no network calls.
+
+- `PLANNER_RESPONSE` rows are aggregated into rolling 60-minute totals, latest
+  session totals, cache hit rates (`cache_read / total_input`), top-4 models,
+  and latest-turn context utilization (vs. 1M).
+- When the latest session records a workspace `cwd`, `git status --porcelain=v1 --branch`
+  is read to display branch name, change count, and ahead/behind counts.
+- The monitor never modifies transcripts or stores or transmits conversation
+  text.
+
 ## Temperature behavior
 
 On macOS, temperature collection first tries the private IOHID sensor route,
@@ -268,8 +328,11 @@ temperature. If no valid source is available, the UI shows `温度 --` / `Temp -
 - An authenticated Codex session for account data
 - Claude Code (terminal or the Claude desktop app's Code tab) for Claude usage,
   signed in with a Claude subscription for the remaining quota
+- Google Antigravity (App or CLI) and a signed-in official `agy` CLI for
+  Antigravity usage and quota
 
-The system monitor continues to work when Codex or Claude data is unavailable.
+The system monitor continues to work when Codex, Claude, or Antigravity data is
+unavailable.
 
 Fetch the locked Rust dependencies once after cloning:
 

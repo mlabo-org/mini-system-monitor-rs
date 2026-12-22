@@ -2,11 +2,11 @@
 
 [English](README.md) | [日本語](README.ja.md)
 
-`eframe/egui` と Rust で実装したmacOSネイティブのシステムモニターです。コンパクトなデスクトップウインドウに、ローカルのCPU・メモリ情報、CodexとClaude Codeの利用状況、Codexのサービスティア操作とRESETクレジット管理をまとめて表示します。利用状況のカードは、前面にあるChatGPT/CodexアプリかClaudeアプリに合わせて自動で切り替わり、どちらかに固定することもできます。
+`eframe/egui` と Rust で実装したmacOSネイティブのシステムモニターです。コンパクトなデスクトップウインドウに、ローカルのCPU・メモリ情報、Codex・Claude Code・Google Antigravityの利用状況、Codexのサービスティア操作とRESETクレジット管理、Antigravityの詳細ビューをまとめて表示します。利用状況のカードは、前面にあるChatGPT/Codex・Claude・Antigravityアプリに合わせて自動で切り替わり、いずれかに固定することもできます。
 
 ## プロジェクトの位置づけ
 
-本プロジェクトは独立した非公式ユーティリティであり、OpenAIやAnthropicとの提携や承認を受けた製品ではありません。Codex連携はローカルの `codex app-server` インターフェースに、Claude連携はローカルのClaude Code会話記録ファイルとAnthropicの非公開の利用状況APIに依存するため、各ツール側の変更に応じて更新が必要になる場合があります。
+本プロジェクトは独立した非公式ユーティリティであり、OpenAI・Anthropic・Googleとの提携や承認を受けた製品ではありません。Codex連携はローカルの `codex app-server` インターフェースに、Claude連携はローカルのClaude Code会話記録ファイルとAnthropicの非公開の利用状況APIに、Antigravity連携は公式の `agy` CLI（`agy usage --json`）とローカルの会話記録ファイルに依存するため、各ツール側の変更に応じて更新が必要になる場合があります。
 
 ## 機能
 
@@ -22,15 +22,24 @@
 
 言語、テーマ、文字サイズ、表示切り替え、RESET自動使用の設定は保存されます。表示モードはモニター画面から切り替えられ、起動時は通常表示になります。
 
-### CodexとClaudeの表示切り替え
+### Codex・Claude・Antigravityの表示切り替え
 
-- 利用状況カードの下に `表示: 自動 / Codex / Claude` のスイッチ
-- 自動では前面のアプリに追従します。ChatGPT/CodexならCodex、ClaudeならClaudeを表示します
+- 利用状況カードの下に `表示: 自動 / Codex / Claude / AGY` のスイッチ
+- 自動では前面のアプリに追従します。ChatGPT/CodexならCodex、ClaudeならClaude、Antigravity（`com.google.antigravity`）ならAGYを表示します
 - ターミナルなど他のアプリや、モニター自身が前面のときは直前の表示を保ちます
-- スイッチの横に、今の表示と「自動検知」か「固定」かを表示します
+- スイッチの横に、今の表示と「自動」か「固定」かを表示します
 - コンパクト表示の3列目も同じ表示に切り替わります
+- 表示対象が別ハーネスへ切り替わったとき（前面アプリ自動検知・手動切替のどちらも）、非選択になった側の外部ウィンドウ（Codex管理／Antigravity詳細）は自動で閉じます
 
-判定は0.5秒ごとに前面アプリのバンドルIDを読むだけで、アクセシビリティ権限は不要です。ターミナルで `claude` や `codex` を使うときは前面がターミナルになるため、見たい方に固定してください。
+判定は0.5秒ごとに前面アプリのバンドルIDを読むだけで、アクセシビリティ権限は不要です。ターミナルで `claude`・`codex`・`agy` を使うときは前面がターミナルになるため、見たい方に固定してください。
+
+### Antigravityの利用状況
+
+- AGY内3P枠（`Claude / GPT`）の5時間枠・週間枠残量とリセット時刻（Gemini枠の5時間・週間クォータは非表示）
+- このMacのAntigravity App / CLIローカルログから集計した直近60分・最新セッションのトークン合計、キャッシュ率と読込／新規入力内訳
+- 最新セッションのコンテキスト使用率（1M上限基準）とモデル名、上位4モデルの利用内訳
+- 最新セッション作業ディレクトリのGitブランチ・変更件数・ahead/behind
+- 独立したサイズ変更可能なAntigravity詳細ウィンドウ（手動クォータ更新、GEMINI APIの残高・課金／使用量／上限へのリンク付き）
 
 ### Claude Codeの利用状況
 
@@ -90,6 +99,13 @@ RESETの期限はCodexから絶対時刻として取得します。表示言語�
 ### Codex管理
 
 <img src="docs/images/codex-controls-dark-en.png" alt="ダークテーマ・英語表示のCodex管理ウィンドウ" width="520">
+
+### Antigravity表示・Antigravity詳細
+
+<p>
+  <img src="docs/images/antigravity-usage-dark-ja.png" alt="Antigravityを表示中、ダークテーマ・日本語表示" width="360">
+  <img src="docs/images/antigravity-details-dark-ja.png" alt="ダークテーマ・日本語表示のAntigravity詳細ウィンドウ" width="340">
+</p>
 
 ## Codex接続
 
@@ -165,6 +181,24 @@ Claude表示は、`CLAUDE_CONFIG_DIR`（未指定時は `~/.claude`）の `proje
 - `--session` を付けると、そのセッションの記録とその下のサブエージェントの記録を時間の区切りなしで合計した `session` も出します。該当する記録がなければ `found` が `false` です。
 - 引数が正しくない場合は使い方を標準エラーに出し、終了コード2で終わります。
 
+## Antigravityの残量と利用記録
+
+### 残量（AGY内 3P枠）
+
+残量は改変なしの公式 `agy` CLI（`agy usage --json`）だけを使って取得します。OAuthトークンの抽出や非公開APIへの直接アクセスは行いません。取得したクォータのうち、`Claude and GPT models`（AGY内3P枠）の5時間枠・週間枠のみ表示します。
+
+- 取得値は `~/Library/Application Support/mini-system-monitor-rs/antigravity-quota-cache.json` に保存し、起動直後から前回値を表示します。
+- 放置中の定期ポーリングは行いません。初回キャッシュ未取得・失効時、ローカルログで会話の進捗を検知したとき（最短2分間隔）、リセット時刻＋15秒を通過したとき（最短30秒間隔）、または手動「更新」／「クォータ更新」を押したとき（10秒クールダウン）のみ `agy usage --json` を実行します。
+- 自動取得が失敗したときは `60秒 → 120秒 → 300秒 → 600秒` でバックオフし、直近の正常値を保持します。
+
+### ローカル利用記録
+
+`~/.gemini/antigravity/brain/*/.system_generated/logs/transcript.jsonl` および `~/.gemini/antigravity-cli/brain/*/.system_generated/logs/transcript.jsonl` を通信なしで10秒ごとに集計します。
+
+- `PLANNER_RESPONSE` 行から直近60分と最新セッションのトークン合計・キャッシュ率（読込 ÷ 全入力）・モデル別上位4件・最新ターンのコンテキスト使用量（`1M` 基準）を算出します。
+- 最新セッションに作業ディレクトリ（`cwd`）が記録されている場合は、`git status --porcelain=v1 --branch` でブランチと変更状態を表示します。
+- モニターは会話記録を変更せず、会話本文を保存・送信しません。
+
 ## 温度取得
 
 macOSでは、最初にprivate IOHIDセンサー経路を試し、次に `sysinfo` のコンポーネント、最後に利用可能な `osx-cpu-temp`、`istats`、`powermetrics` を時間制限付きで試します。これはApple SiliconのSoC/PMU系温度をベストエフォートで取得するもので、個別CPUコアの厳密な温度ではありません。有効な値を取得できない場合は `温度 --` / `Temp --` と表示します。
@@ -177,8 +211,9 @@ macOSでは、最初にprivate IOHIDセンサー経路を試し、次に `sysinf
 - Codex機能を使う場合はCodex CLI、Codexアプリ、またはChatGPTアプリ
 - アカウント情報を取得する場合は認証済みCodexセッション
 - Claude機能を使う場合はClaude Code（ターミナル、またはClaudeデスクトップアプリのCodeタブ）。残量の表示にはClaudeのサブスクリプションでのログインが必要
+- Antigravity機能を使う場合はGoogle Antigravity（AppまたはCLI）と、サインイン済みの公式 `agy` CLI
 
-CodexやClaudeのデータを取得できない場合でも、システムモニター部分は動作します。
+Codex・Claude・Antigravityのデータを取得できない場合でも、システムモニター部分は動作します。
 
 clone直後に、固定済みRust依存関係を一度取得します。
 
