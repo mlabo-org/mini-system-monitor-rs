@@ -1,3 +1,5 @@
+mod antigravity_quota;
+mod antigravity_usage;
 mod claude_quota;
 mod claude_renew;
 mod claude_usage;
@@ -14,6 +16,12 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+use antigravity_quota::{
+    AntigravityControl, AntigravityQuotaPoller, AntigravityQuotaState, AutoRefreshReason,
+};
+use antigravity_usage::{
+    AntigravityGitStatus, AntigravityLocalUsage, AntigravityUsageSampler, CONTEXT_LIMIT_ASSUMED,
+};
 use claude_quota::{ClaudeQuotaError, ClaudeQuotaPoller, ClaudeQuotaState};
 use claude_usage::ClaudeUsageSampler;
 use codex_usage::{
@@ -41,6 +49,8 @@ const COMPACT_MIN_WINDOW_SIZE: [f32; 2] = [430.0, 196.0];
 const FRONTMOST_POLL_INTERVAL: Duration = Duration::from_millis(500);
 const CODEX_WINDOW_SIZE: [f32; 2] = [640.0, 820.0];
 const CODEX_MIN_WINDOW_SIZE: [f32; 2] = [560.0, 640.0];
+const AGY_WINDOW_SIZE: [f32; 2] = [440.0, 690.0];
+const AGY_MIN_WINDOW_SIZE: [f32; 2] = [380.0, 520.0];
 const CODEX_WINDOW_GAP: f32 = 12.0;
 const CODEX_SCREEN_MARGIN: f32 = 8.0;
 const CODEX_WINDOW_CHROME_ESTIMATE: [f32; 2] = [0.0, 40.0];
@@ -86,7 +96,8 @@ impl ThemeChoice {
 }
 
 /// Which assistant's usage the main window shows. `Auto` follows the frontmost
-/// Codex or Claude app and keeps the last view while any other app is in front.
+/// Codex, Claude, or Antigravity app and keeps the last view while any other
+/// app is in front.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
 enum AssistantChoice {
@@ -94,6 +105,7 @@ enum AssistantChoice {
     Auto,
     Codex,
     Claude,
+    Antigravity,
 }
 
 impl AssistantChoice {
@@ -102,6 +114,7 @@ impl AssistantChoice {
             Self::Auto => detected,
             Self::Codex => Assistant::Codex,
             Self::Claude => Assistant::Claude,
+            Self::Antigravity => Assistant::Antigravity,
         }
     }
 }
@@ -214,6 +227,7 @@ struct Palette {
     text_subtle: Color32,
     codex_accent: Color32,
     claude_accent: Color32,
+    antigravity_accent: Color32,
     token_accent: Color32,
     warning_amber: Color32,
     error_red: Color32,
@@ -235,6 +249,7 @@ impl Palette {
                 text_subtle: Color32::from_rgb(104, 115, 110),
                 codex_accent: Color32::from_rgb(91, 159, 255),
                 claude_accent: Color32::from_rgb(222, 136, 104),
+                antigravity_accent: Color32::from_rgb(76, 204, 178),
                 token_accent: Color32::from_rgb(246, 190, 82),
                 warning_amber: Color32::from_rgb(238, 170, 83),
                 error_red: Color32::from_rgb(236, 100, 95),
@@ -252,6 +267,7 @@ impl Palette {
                 text_subtle: Color32::from_rgb(128, 139, 133),
                 codex_accent: Color32::from_rgb(34, 103, 198),
                 claude_accent: Color32::from_rgb(176, 84, 52),
+                antigravity_accent: Color32::from_rgb(20, 132, 114),
                 token_accent: Color32::from_rgb(169, 111, 14),
                 warning_amber: Color32::from_rgb(177, 112, 30),
                 error_red: Color32::from_rgb(196, 61, 57),
@@ -298,6 +314,15 @@ struct MonitorApp {
     claude_quota_rx: Receiver<ClaudeQuotaState>,
     claude_tokens: Option<TokenUsageState>,
     claude_tokens_rx: Receiver<TokenUsageState>,
+    antigravity_quota: AntigravityQuotaState,
+    antigravity_quota_rx: Receiver<AntigravityQuotaState>,
+    antigravity_usage: Option<AntigravityLocalUsage>,
+    antigravity_usage_rx: Receiver<AntigravityLocalUsage>,
+    antigravity_control_tx: Sender<AntigravityControl>,
+    antigravity_details_open: bool,
+    antigravity_details_position: Option<Pos2>,
+    antigravity_details_needs_exact_position: bool,
+    antigravity_details_resize_pending: bool,
     detected_assistant: Assistant,
     last_frontmost_check: Option<Instant>,
     codex_control_tx: Sender<CodexControl>,
@@ -372,6 +397,8 @@ impl MonitorApp {
 
         let (snapshot, rx) = start_metrics_sampler();
         let (codex_control_tx, codex_rx) = start_codex_usage_sampler(preferences.auto_reset);
+        let (antigravity_control_tx, antigravity_quota_rx, antigravity_usage_rx) =
+            start_antigravity_samplers();
 
         Self {
             snapshot,
@@ -385,6 +412,15 @@ impl MonitorApp {
             claude_quota_rx: start_claude_quota_poller(),
             claude_tokens: None,
             claude_tokens_rx: start_claude_usage_sampler(),
+            antigravity_quota: AntigravityQuotaState::loading(),
+            antigravity_quota_rx,
+            antigravity_usage: None,
+            antigravity_usage_rx,
+            antigravity_control_tx,
+            antigravity_details_open: false,
+            antigravity_details_position: None,
+            antigravity_details_needs_exact_position: false,
+            antigravity_details_resize_pending: false,
             detected_assistant: Assistant::Codex,
             last_frontmost_check: None,
             codex_control_tx,
@@ -419,6 +455,12 @@ impl MonitorApp {
         }
         while let Ok(claude_tokens) = self.claude_tokens_rx.try_recv() {
             self.claude_tokens = Some(claude_tokens);
+        }
+        while let Ok(antigravity_quota) = self.antigravity_quota_rx.try_recv() {
+            self.antigravity_quota = antigravity_quota;
+        }
+        while let Ok(antigravity_usage) = self.antigravity_usage_rx.try_recv() {
+            self.antigravity_usage = Some(antigravity_usage);
         }
     }
 
@@ -457,6 +499,179 @@ impl MonitorApp {
             self.close_codex_details();
         } else {
             self.open_codex_details();
+        }
+    }
+
+    fn open_antigravity_details(&mut self) {
+        self.antigravity_details_open = true;
+        self.antigravity_details_position = None;
+        self.antigravity_details_needs_exact_position = true;
+    }
+
+    fn close_antigravity_details(&mut self) {
+        self.antigravity_details_open = false;
+        self.antigravity_details_position = None;
+        self.antigravity_details_needs_exact_position = false;
+        self.antigravity_details_resize_pending = false;
+    }
+
+    fn toggle_antigravity_details(&mut self) {
+        if self.antigravity_details_open {
+            self.close_antigravity_details();
+        } else {
+            self.open_antigravity_details();
+        }
+    }
+
+    fn sync_details_windows_for_assistant(&mut self, assistant: Assistant) {
+        let (keep_codex, keep_antigravity) = details_open_for_assistant(
+            assistant,
+            self.codex_details_open,
+            self.antigravity_details_open,
+        );
+        if !keep_codex && self.codex_details_open {
+            self.close_codex_details();
+        }
+        if !keep_antigravity && self.antigravity_details_open {
+            self.close_antigravity_details();
+        }
+    }
+
+    fn trigger_antigravity_manual_refresh(&mut self) {
+        if self.antigravity_quota.refreshing {
+            return;
+        }
+        self.antigravity_quota.cooldown_seconds = None;
+        if self
+            .antigravity_control_tx
+            .send(AntigravityControl::RefreshManual)
+            .is_err()
+        {
+            self.antigravity_quota.error =
+                Some("Antigravity background worker is unavailable".to_owned());
+        }
+    }
+
+    fn draw_antigravity_details_window(&mut self, ctx: &egui::Context, language: Language) {
+        if !self.antigravity_details_open {
+            return;
+        }
+
+        let parent_rect = ctx.input(|input| input.viewport().outer_rect);
+        let screen_rect = parent_rect.and_then(|parent_rect| {
+            visible_screen_rects(ctx.zoom_factor())
+                .into_iter()
+                .max_by(|left, right| compare_screens_for_parent(*left, *right, parent_rect))
+        });
+        let chrome_estimate = Vec2::new(
+            CODEX_WINDOW_CHROME_ESTIMATE[0],
+            CODEX_WINDOW_CHROME_ESTIMATE[1] / ctx.zoom_factor().max(0.01),
+        );
+        let desired_inner_size = screen_rect
+            .map(|screen_rect| {
+                let available_width = (screen_rect.width() - CODEX_SCREEN_MARGIN * 2.0).max(1.0);
+                let available_height =
+                    (screen_rect.height() - chrome_estimate.y - CODEX_SCREEN_MARGIN * 2.0).max(1.0);
+                Vec2::new(
+                    AGY_WINDOW_SIZE[0].min(available_width),
+                    AGY_WINDOW_SIZE[1].min(available_height),
+                )
+            })
+            .unwrap_or_else(|| Vec2::new(AGY_WINDOW_SIZE[0], AGY_WINDOW_SIZE[1]));
+        let minimum_inner_size = Vec2::new(
+            AGY_MIN_WINDOW_SIZE[0].min(desired_inner_size.x),
+            AGY_MIN_WINDOW_SIZE[1].min(desired_inner_size.y),
+        );
+        if self.antigravity_details_position.is_none()
+            && let (Some(parent_rect), Some(screen_rect)) = (parent_rect, screen_rect)
+        {
+            let estimated_outer_size = desired_inner_size + chrome_estimate;
+            self.antigravity_details_position = Some(adjacent_window_position(
+                parent_rect,
+                estimated_outer_size,
+                screen_rect,
+            ));
+        }
+
+        let quota = self.antigravity_quota.clone();
+        let usage = self.antigravity_usage.clone();
+        let mut open = true;
+        let mut close_requested = false;
+        let mut refresh_requested = false;
+        let mut measured_outer_size = None;
+        let resize_ready = self.antigravity_details_resize_pending
+            && (ctx.zoom_factor() - self.preferences.zoom_factor()).abs() < 0.001;
+        let needs_exact_position = self.antigravity_details_needs_exact_position
+            && !self.antigravity_details_resize_pending;
+        let viewport_id = egui::ViewportId::from_hash_of("antigravity_details_window");
+        let title = match language {
+            Language::Japanese => "Antigravity 詳細",
+            Language::English => "Antigravity details",
+        };
+        let mut viewport_builder = egui::ViewportBuilder::default()
+            .with_title(title)
+            .with_inner_size(desired_inner_size)
+            .with_min_inner_size(minimum_inner_size)
+            .with_resizable(true)
+            .with_window_level(egui::WindowLevel::AlwaysOnTop);
+        if let Some(position) = self.antigravity_details_position {
+            viewport_builder = viewport_builder.with_position(position);
+        }
+
+        ctx.show_viewport_immediate(viewport_id, viewport_builder, |ui, _class| {
+            if ui.ctx().input(|input| input.viewport().close_requested()) {
+                open = false;
+            }
+            if needs_exact_position {
+                measured_outer_size = ui
+                    .ctx()
+                    .input(|input| input.viewport().outer_rect.map(|rect| rect.size()));
+            }
+            draw_antigravity_details(
+                ui,
+                &quota,
+                usage.as_ref(),
+                language,
+                &mut refresh_requested,
+                &mut close_requested,
+            );
+        });
+
+        if resize_ready {
+            ctx.send_viewport_cmd_to(
+                viewport_id,
+                egui::ViewportCommand::MinInnerSize(minimum_inner_size),
+            );
+            ctx.send_viewport_cmd_to(
+                viewport_id,
+                egui::ViewportCommand::InnerSize(desired_inner_size),
+            );
+            self.antigravity_details_resize_pending = false;
+        }
+
+        if close_requested {
+            open = false;
+        }
+
+        if let (Some(parent_rect), Some(screen_rect), Some(outer_size)) =
+            (parent_rect, screen_rect, measured_outer_size)
+        {
+            let exact_position = adjacent_window_position(parent_rect, outer_size, screen_rect);
+            ctx.send_viewport_cmd_to(
+                viewport_id,
+                egui::ViewportCommand::OuterPosition(exact_position),
+            );
+            self.antigravity_details_position = Some(exact_position);
+            self.antigravity_details_needs_exact_position = false;
+        }
+
+        if open {
+            self.antigravity_details_open = true;
+        } else {
+            self.close_antigravity_details();
+        }
+        if refresh_requested {
+            self.trigger_antigravity_manual_refresh();
         }
     }
 
@@ -618,6 +833,17 @@ enum CodexUiAction {
     SetServiceTier(CodexServiceTier),
 }
 
+fn details_open_for_assistant(
+    assistant: Assistant,
+    codex_open: bool,
+    antigravity_open: bool,
+) -> (bool, bool) {
+    (
+        codex_open && assistant == Assistant::Codex,
+        antigravity_open && assistant == Assistant::Antigravity,
+    )
+}
+
 impl eframe::App for MonitorApp {
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         if let Ok(json) = serde_json::to_string(&self.preferences) {
@@ -639,6 +865,7 @@ impl eframe::App for MonitorApp {
         self.receive_latest_snapshot();
         self.receive_latest_codex_usage();
         self.detect_frontmost_assistant();
+        self.sync_details_windows_for_assistant(self.assistant());
         ctx.request_repaint_after(Duration::from_millis(250));
     }
 
@@ -694,21 +921,51 @@ impl eframe::App for MonitorApp {
                                 palette,
                             );
                         }
+                        Assistant::Antigravity => {
+                            if let Some(action) = draw_antigravity_usage_card(
+                                ui,
+                                &self.antigravity_quota,
+                                self.antigravity_usage.as_ref(),
+                                self.antigravity_details_open,
+                                language,
+                                palette,
+                            ) {
+                                match action {
+                                    AntigravityCardAction::ToggleDetails => {
+                                        self.toggle_antigravity_details();
+                                    }
+                                    AntigravityCardAction::Refresh => {
+                                        self.trigger_antigravity_manual_refresh();
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 DisplayMode::Compact => {
                     should_toggle_mode |= draw_toggle_space(ui, 11.0);
+                    let details_open = match assistant {
+                        Assistant::Codex => self.codex_details_open,
+                        Assistant::Antigravity => self.antigravity_details_open,
+                        Assistant::Claude => false,
+                    };
                     if draw_compact_card(
                         ui,
                         &self.snapshot,
                         assistant,
                         &self.codex_usage,
                         &self.claude_quota,
-                        self.codex_details_open,
+                        &self.antigravity_quota,
+                        self.antigravity_usage.as_ref(),
+                        details_open,
                         language,
                         palette,
                     ) {
-                        self.toggle_codex_details();
+                        match assistant {
+                            Assistant::Codex => self.toggle_codex_details(),
+                            Assistant::Antigravity => self.toggle_antigravity_details(),
+                            Assistant::Claude => {}
+                        }
                     }
                 }
             }
@@ -721,6 +978,7 @@ impl eframe::App for MonitorApp {
                 language,
                 palette,
             );
+            self.sync_details_windows_for_assistant(self.assistant());
             ui.add_space(4.0);
             let previous_font_size = self.preferences.font_size_points;
             if draw_preferences(
@@ -736,6 +994,9 @@ impl eframe::App for MonitorApp {
                     self.codex_details_position = None;
                     self.codex_details_needs_exact_position = self.codex_details_open;
                     self.codex_details_resize_pending = self.codex_details_open;
+                    self.antigravity_details_position = None;
+                    self.antigravity_details_needs_exact_position = self.antigravity_details_open;
+                    self.antigravity_details_resize_pending = self.antigravity_details_open;
                 }
             }
 
@@ -743,6 +1004,7 @@ impl eframe::App for MonitorApp {
         });
 
         self.draw_codex_details_window(ui.ctx(), language);
+        self.draw_antigravity_details_window(ui.ctx(), language);
 
         if should_toggle_mode {
             self.display_mode = self.display_mode.toggled();
@@ -1313,6 +1575,102 @@ fn start_codex_usage_sampler(
     (control_tx, rx)
 }
 
+fn start_antigravity_samplers() -> (
+    Sender<AntigravityControl>,
+    Receiver<AntigravityQuotaState>,
+    Receiver<AntigravityLocalUsage>,
+) {
+    let (quota_tx, quota_rx) = mpsc::channel();
+    let (usage_tx, usage_rx) = mpsc::channel();
+    let (control_tx, control_rx) = mpsc::channel();
+    let activity_tx = control_tx.clone();
+
+    thread::spawn(move || {
+        let mut sampler = AntigravityUsageSampler::from_env();
+        loop {
+            let sample = sampler.sample(unix_now_seconds());
+            if let Some(session) = &sample.latest_session {
+                let _ = activity_tx.send(AntigravityControl::ActivityObserved(
+                    session.activity_snapshot(),
+                ));
+            }
+            if usage_tx.send(sample).is_err() {
+                break;
+            }
+            thread::sleep(Duration::from_secs(10));
+        }
+    });
+
+    thread::spawn(move || {
+        let mut poller = AntigravityQuotaPoller::default();
+        if quota_tx.send(poller.initial_state()).is_err() {
+            return;
+        }
+
+        let initial_now = unix_now_seconds();
+        if matches!(
+            poller.decide_auto_refresh(initial_now),
+            Some(AutoRefreshReason::Initial)
+        ) {
+            if quota_tx.send(poller.refreshing_state()).is_err() {
+                return;
+            }
+            if quota_tx
+                .send(poller.execute_refresh(false, unix_now_seconds()))
+                .is_err()
+            {
+                return;
+            }
+        }
+
+        loop {
+            match control_rx.recv_timeout(Duration::from_secs(10)) {
+                Ok(AntigravityControl::RefreshManual) => {
+                    let now = unix_now_seconds();
+                    if let Some(wait_secs) = poller.manual_cooldown_remaining(now) {
+                        if quota_tx.send(poller.cooldown_state(wait_secs)).is_err() {
+                            break;
+                        }
+                        continue;
+                    }
+                    if quota_tx.send(poller.refreshing_state()).is_err() {
+                        break;
+                    }
+                    if quota_tx.send(poller.execute_refresh(true, now)).is_err() {
+                        break;
+                    }
+                }
+                Ok(AntigravityControl::ActivityObserved(snapshot)) => {
+                    poller.observe_activity(snapshot);
+                    let now = unix_now_seconds();
+                    if poller.decide_auto_refresh(now).is_some() {
+                        if quota_tx.send(poller.refreshing_state()).is_err() {
+                            break;
+                        }
+                        if quota_tx.send(poller.execute_refresh(false, now)).is_err() {
+                            break;
+                        }
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    let now = unix_now_seconds();
+                    if poller.decide_auto_refresh(now).is_some() {
+                        if quota_tx.send(poller.refreshing_state()).is_err() {
+                            break;
+                        }
+                        if quota_tx.send(poller.execute_refresh(false, now)).is_err() {
+                            break;
+                        }
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+    });
+
+    (control_tx, quota_rx, usage_rx)
+}
+
 fn draw_header(
     ui: &mut egui::Ui,
     last_update: Instant,
@@ -1472,6 +1830,8 @@ fn draw_compact_card(
     assistant: Assistant,
     state: &CodexUsageState,
     claude_quota: &ClaudeQuotaState,
+    antigravity_quota: &AntigravityQuotaState,
+    antigravity_usage: Option<&AntigravityLocalUsage>,
     details_open: bool,
     language: Language,
     palette: Palette,
@@ -1577,6 +1937,80 @@ fn draw_compact_card(
             palette,
         );
         return false;
+    }
+
+    if assistant == Assistant::Antigravity {
+        let bucket = antigravity_quota
+            .content
+            .as_ref()
+            .map(|quota| quota.bucket_at(unix_now_seconds()));
+        let ctx_suffix = antigravity_usage
+            .and_then(|usage| usage.latest_session.as_ref())
+            .map(|session| format!(" · Ctx {}%", session.context_percent()))
+            .unwrap_or_default();
+        draw_compact_metric(
+            &painter,
+            codex_rect,
+            CompactMetricDisplay {
+                title: if details_open { "AGY ×" } else { "AGY ›" },
+                value: match (bucket.as_ref(), language) {
+                    (Some(bucket), Language::Japanese) => {
+                        format!("5h {}残", bucket.five_hour.remaining_text())
+                    }
+                    (Some(bucket), Language::English) => {
+                        format!("5h {} left", bucket.five_hour.remaining_text())
+                    }
+                    (None, _) => antigravity_status_label(antigravity_quota, language).to_owned(),
+                },
+                detail: match (bucket.as_ref(), language) {
+                    (Some(bucket), Language::Japanese) => {
+                        format!("週{}{ctx_suffix}", bucket.weekly.remaining_text())
+                    }
+                    (Some(bucket), Language::English) => {
+                        format!("W{}{ctx_suffix}", bucket.weekly.remaining_text())
+                    }
+                    (None, Language::Japanese) => {
+                        if ctx_suffix.is_empty() {
+                            "3P枠 --".to_owned()
+                        } else {
+                            ctx_suffix.trim_start_matches(" · ").to_owned()
+                        }
+                    }
+                    (None, Language::English) => {
+                        if ctx_suffix.is_empty() {
+                            "3P --".to_owned()
+                        } else {
+                            ctx_suffix.trim_start_matches(" · ").to_owned()
+                        }
+                    }
+                },
+                percent: bucket
+                    .as_ref()
+                    .and_then(|bucket| {
+                        bucket
+                            .five_hour
+                            .remaining_percent
+                            .or(bucket.weekly.remaining_percent)
+                    })
+                    .map(f32::from)
+                    .unwrap_or(0.0),
+                accent: if antigravity_quota.status == CodexUsageStatus::Ready {
+                    palette.antigravity_accent
+                } else {
+                    status_color(antigravity_quota.status, palette)
+                },
+            },
+            palette,
+        );
+        return ui
+            .interact(
+                codex_rect,
+                ui.make_persistent_id("compact_antigravity_details"),
+                Sense::click(),
+            )
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .on_hover_text(antigravity_details_toggle_tooltip(details_open, language))
+            .clicked();
     }
 
     draw_compact_metric(
@@ -2057,6 +2491,314 @@ fn draw_claude_usage_card(
     });
 }
 
+#[derive(Clone, Copy)]
+enum AntigravityCardAction {
+    ToggleDetails,
+    Refresh,
+}
+
+fn antigravity_status_label(quota: &AntigravityQuotaState, language: Language) -> &'static str {
+    if quota.refreshing {
+        match language {
+            Language::Japanese => "更新中…",
+            Language::English => "UPDATING…",
+        }
+    } else {
+        localized_status(quota.status, language)
+    }
+}
+
+fn draw_antigravity_usage_card(
+    ui: &mut egui::Ui,
+    quota: &AntigravityQuotaState,
+    usage: Option<&AntigravityLocalUsage>,
+    details_open: bool,
+    language: Language,
+    palette: Palette,
+) -> Option<AntigravityCardAction> {
+    let available_width = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(available_width, 194.0), Sense::hover());
+    let painter = ui.painter_at(rect);
+
+    painter.rect_filled(rect, 12.0, palette.card_bg);
+    painter.rect_stroke(
+        rect,
+        12.0,
+        Stroke::new(1.0_f32, palette.card_stroke),
+        StrokeKind::Inside,
+    );
+
+    let inner = rect.shrink2(Vec2::new(15.0, 12.0));
+    painter.text(
+        inner.left_top(),
+        Align2::LEFT_TOP,
+        match language {
+            Language::Japanese => "Antigravity 使用量",
+            Language::English => "Antigravity usage",
+        },
+        FontId::proportional(14.0),
+        palette.text_main,
+    );
+    painter.text(
+        Pos2::new(inner.right(), inner.top() + 1.0),
+        Align2::RIGHT_TOP,
+        antigravity_status_label(quota, language),
+        FontId::proportional(10.0),
+        if quota.refreshing {
+            palette.antigravity_accent
+        } else {
+            status_color(quota.status, palette)
+        },
+    );
+
+    let footer_height = 26.0;
+    let footer_rect = Rect::from_min_max(
+        Pos2::new(inner.left(), inner.bottom() - footer_height),
+        inner.right_bottom(),
+    );
+    let content_rect = Rect::from_min_max(
+        Pos2::new(inner.left(), inner.top() + 31.0),
+        Pos2::new(inner.right(), footer_rect.top() - 7.0),
+    );
+
+    let bucket = quota
+        .content
+        .as_ref()
+        .map(|content| content.bucket_at(unix_now_seconds()));
+    ui.scope_builder(egui::UiBuilder::new().max_rect(content_rect), |ui| {
+        ui.set_clip_rect(content_rect);
+        ui.set_width(content_rect.width());
+        ui.columns(2, |columns| {
+            draw_quota_section(
+                &mut columns[0],
+                bucket.as_ref(),
+                "Claude / GPT",
+                Some(match language {
+                    Language::Japanese => "未取得",
+                    Language::English => "Unavailable",
+                }),
+                language,
+                (quota.status == CodexUsageStatus::Ready).then_some(palette.antigravity_accent),
+                palette,
+            );
+            draw_antigravity_token_section(&mut columns[1], usage, language, palette);
+        });
+    });
+
+    let mut action = None;
+    ui.scope_builder(egui::UiBuilder::new().max_rect(footer_rect), |ui| {
+        ui.set_clip_rect(footer_rect);
+        ui.set_width(footer_rect.width());
+        ui.horizontal_centered(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            let status_text = if let Some(wait) = quota.cooldown_seconds {
+                match language {
+                    Language::Japanese => format!("再更新まで {wait}秒"),
+                    Language::English => format!("Wait {wait}s"),
+                }
+            } else if let Some(err) = &quota.error {
+                compact_text(err, 22)
+            } else {
+                last_updated_text(quota.content.as_ref().map(|c| c.fetched_at), language)
+            };
+            let status_fg = if quota.error.is_some() {
+                status_color(quota.status, palette)
+            } else if quota.cooldown_seconds.is_some() {
+                palette.warning_amber
+            } else {
+                palette.text_muted
+            };
+            ui.label(RichText::new(status_text).size(10.5).color(status_fg))
+                .on_hover_text(match language {
+                    Language::Japanese => {
+                        "公式 agy CLI（agy usage --json）から AGY 内 3P 枠（Claude / GPT）のみ取得します。\n会話が進んだとき（最短2分間隔）・リセット時刻通過後・手動更新時のみ実行し、放置時は通信しません。"
+                    }
+                    Language::English => {
+                        "Reads the AGY 3P (Claude / GPT) quota via the official agy CLI (agy usage --json).\nRuns only on new conversation activity (min 2m gap), after a reset boundary, or on manual refresh; no polling while idle."
+                    }
+                });
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new(antigravity_details_toggle_label(details_open, language))
+                                .size(11.0),
+                        )
+                        .min_size(Vec2::new(56.0, 22.0))
+                        .selected(details_open),
+                    )
+                    .on_hover_text(antigravity_details_toggle_tooltip(details_open, language))
+                    .clicked()
+                {
+                    action = Some(AntigravityCardAction::ToggleDetails);
+                }
+                if ui
+                    .add_enabled(
+                        !quota.refreshing,
+                        egui::Button::new(
+                            RichText::new(match language {
+                                Language::Japanese => "更新",
+                                Language::English => "Refresh",
+                            })
+                            .size(11.0),
+                        )
+                        .min_size(Vec2::new(44.0, 22.0)),
+                    )
+                    .clicked()
+                {
+                    action = Some(AntigravityCardAction::Refresh);
+                }
+            });
+        });
+    });
+
+    action
+}
+
+fn draw_antigravity_token_section(
+    ui: &mut egui::Ui,
+    usage: Option<&AntigravityLocalUsage>,
+    language: Language,
+    palette: Palette,
+) {
+    let (rect, response) =
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), 106.0), Sense::hover());
+    let painter = ui.painter_at(rect);
+    let title = match language {
+        Language::Japanese => "トークン · 直近1時間",
+        Language::English => "Tokens · last hour",
+    };
+    painter.text(
+        rect.left_top(),
+        Align2::LEFT_TOP,
+        title,
+        FontId::proportional(12.0),
+        palette.text_main,
+    );
+
+    let total = usage
+        .map(|u| format_usage_compact_num(u.window.total_tokens))
+        .unwrap_or_else(|| "--".to_owned());
+    painter.text(
+        rect.left_top() + Vec2::new(0.0, 23.0),
+        Align2::LEFT_TOP,
+        total,
+        FontId::proportional(26.0),
+        palette.token_accent,
+    );
+
+    let (line1, line2, line3, line3_color) = if let Some(u) = usage {
+        let ctx_line = if let Some(session) = &u.latest_session {
+            let pct = session.context_percent();
+            let used = format_usage_compact_num(session.latest_context_tokens);
+            match language {
+                Language::Japanese => format!("コンテキスト {pct}% ({used}/1M)"),
+                Language::English => format!("Context {pct}% ({used}/1M)"),
+            }
+        } else {
+            match language {
+                Language::Japanese => "コンテキスト --".to_owned(),
+                Language::English => "Context --".to_owned(),
+            }
+        };
+
+        let hit = format_rate_percent(u.window.cache_hit_rate());
+        let cache_line = match language {
+            Language::Japanese => {
+                format!(
+                    "キャッシュ {hit} · 出 {} / {}t",
+                    format_usage_compact_num(u.window.output_tokens),
+                    u.window.turns
+                )
+            }
+            Language::English => {
+                format!(
+                    "Cache {hit} · out {} / {}t",
+                    format_usage_compact_num(u.window.output_tokens),
+                    u.window.turns
+                )
+            }
+        };
+
+        let sub = if let Some(git) = &u.git_status {
+            let text = format_git_status_short(git, language);
+            let color = if git.clean {
+                palette.accent_green
+            } else {
+                palette.warning_amber
+            };
+            (compact_text(&text, 28), color)
+        } else if let Some(model) = u
+            .latest_session
+            .as_ref()
+            .and_then(|session| session.model.as_deref())
+        {
+            (compact_text(model, 28), palette.text_muted)
+        } else {
+            (
+                match language {
+                    Language::Japanese => "ローカルログ · 10秒更新".to_owned(),
+                    Language::English => "Local logs · 10s".to_owned(),
+                },
+                palette.text_muted,
+            )
+        };
+        (ctx_line, cache_line, sub.0, sub.1)
+    } else {
+        (
+            match language {
+                Language::Japanese => "ローカルログ読込中…".to_owned(),
+                Language::English => "Reading local logs…".to_owned(),
+            },
+            String::new(),
+            String::new(),
+            palette.text_muted,
+        )
+    };
+
+    for (y, text, color) in [
+        (55.0, line1, palette.text_muted),
+        (73.0, line2, palette.text_muted),
+        (91.0, line3, line3_color),
+    ] {
+        painter.text(
+            rect.left_top() + Vec2::new(0.0, y),
+            Align2::LEFT_TOP,
+            text,
+            FontId::proportional(10.5),
+            color,
+        );
+    }
+
+    response.on_hover_text(match language {
+        Language::Japanese => {
+            "Antigravity App / CLI のローカルログを通信なしで10秒ごとに集計します。\nキャッシュ率・最新セッション・モデル別内訳・Git状態・GEMINI APIリンクは「詳細…」ウィンドウで確認できます。"
+        }
+        Language::English => {
+            "Aggregates local Antigravity App / CLI logs every 10s offline.\nOpen Details for cache breakdowns, session totals, model table, Git status, and Gemini API links."
+        }
+    });
+}
+
+fn antigravity_details_toggle_label(details_open: bool, language: Language) -> &'static str {
+    match (details_open, language) {
+        (false, Language::Japanese) => "詳細…",
+        (true, Language::Japanese) => "閉じる",
+        (false, Language::English) => "Details…",
+        (true, Language::English) => "Close",
+    }
+}
+
+fn antigravity_details_toggle_tooltip(details_open: bool, language: Language) -> &'static str {
+    match (details_open, language) {
+        (false, Language::Japanese) => "Antigravity 詳細ウィンドウを開く",
+        (true, Language::Japanese) => "Antigravity 詳細ウィンドウを閉じる",
+        (false, Language::English) => "Open Antigravity details",
+        (true, Language::English) => "Close Antigravity details",
+    }
+}
+
 fn claude_quota_error_text(error: &ClaudeQuotaError, language: Language) -> String {
     match (error, language) {
         (ClaudeQuotaError::SignedOut, Language::Japanese) => "Claude Code未ログイン".to_owned(),
@@ -2084,7 +2826,7 @@ fn draw_assistant_switch(
 ) {
     ui.scope(|ui| {
         ui.spacing_mut().item_spacing = Vec2::new(4.0, 2.0);
-        ui.spacing_mut().button_padding = Vec2::new(8.0, 1.0);
+        ui.spacing_mut().button_padding = Vec2::new(6.0, 1.0);
         ui.horizontal(|ui| {
             ui.label(match language {
                 Language::Japanese => "表示",
@@ -2099,10 +2841,10 @@ fn draw_assistant_switch(
                     },
                     match language {
                         Language::Japanese => {
-                            "前面のアプリ（ChatGPT/Codex か Claude）に合わせて切り替えます。\nターミナルなど他のアプリが前面のときは直前の表示を保ちます。"
+                            "前面のアプリ（ChatGPT/Codex・Claude・Antigravity）に合わせて切り替えます。\nターミナルなど他のアプリが前面のときは直前の表示を保ちます。"
                         }
                         Language::English => {
-                            "Follows the frontmost app (ChatGPT/Codex or Claude).\nKeeps the previous view while another app, such as a terminal, is in front."
+                            "Follows the frontmost app (ChatGPT/Codex, Claude, or Antigravity).\nKeeps the previous view while another app, such as a terminal, is in front."
                         }
                     },
                 ),
@@ -2122,6 +2864,14 @@ fn draw_assistant_switch(
                         Language::English => "Always show Claude",
                     },
                 ),
+                (
+                    AssistantChoice::Antigravity,
+                    "AGY",
+                    match language {
+                        Language::Japanese => "Antigravity の表示に固定します",
+                        Language::English => "Always show Antigravity",
+                    },
+                ),
             ] {
                 ui.selectable_value(choice, option, label)
                     .on_hover_text(tooltip);
@@ -2129,11 +2879,12 @@ fn draw_assistant_switch(
             let (name, color) = match shown {
                 Assistant::Codex => ("Codex", palette.codex_accent),
                 Assistant::Claude => ("Claude", palette.claude_accent),
+                Assistant::Antigravity => ("AGY", palette.antigravity_accent),
             };
             ui.label(
                 RichText::new(match (*choice, language) {
-                    (AssistantChoice::Auto, Language::Japanese) => format!("· {name}（自動検知）"),
-                    (AssistantChoice::Auto, Language::English) => format!("· {name} (detected)"),
+                    (AssistantChoice::Auto, Language::Japanese) => format!("· {name}（自動）"),
+                    (AssistantChoice::Auto, Language::English) => format!("· {name} (auto)"),
                     (_, Language::Japanese) => format!("· {name}（固定）"),
                     (_, Language::English) => format!("· {name} (pinned)"),
                 })
@@ -2322,6 +3073,707 @@ fn draw_codex_management(
                 ui.add_space(4.0);
             });
     });
+}
+
+fn draw_antigravity_details(
+    ui: &mut egui::Ui,
+    quota: &AntigravityQuotaState,
+    usage: Option<&AntigravityLocalUsage>,
+    language: Language,
+    refresh_requested: &mut bool,
+    close_requested: &mut bool,
+) {
+    let palette = Palette::for_theme(ui.ctx().theme());
+    ui.painter()
+        .rect_filled(ui.max_rect(), 0.0, palette.panel_bg);
+    let content_rect = ui.max_rect().shrink2(Vec2::new(16.0, 14.0));
+
+    ui.scope_builder(egui::UiBuilder::new().max_rect(content_rect), |ui| {
+        ui.set_width(content_rect.width());
+
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.label(
+                    RichText::new(match language {
+                        Language::Japanese => "Antigravity 詳細",
+                        Language::English => "Antigravity details",
+                    })
+                    .size(17.0)
+                    .strong()
+                    .color(palette.text_main),
+                );
+                ui.label(
+                    RichText::new(last_updated_text(
+                        quota.content.as_ref().map(|c| c.fetched_at),
+                        language,
+                    ))
+                    .size(11.0)
+                    .color(palette.text_muted),
+                );
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new(antigravity_details_toggle_label(true, language))
+                                .size(12.0),
+                        )
+                        .min_size(Vec2::new(56.0, 24.0)),
+                    )
+                    .on_hover_text(antigravity_details_toggle_tooltip(true, language))
+                    .clicked()
+                {
+                    *close_requested = true;
+                }
+                if ui
+                    .add_enabled(
+                        !quota.refreshing,
+                        egui::Button::new(
+                            RichText::new(match language {
+                                Language::Japanese => "クォータ更新",
+                                Language::English => "Refresh quota",
+                            })
+                            .size(12.0),
+                        )
+                        .min_size(Vec2::new(82.0, 24.0)),
+                    )
+                    .clicked()
+                {
+                    *refresh_requested = true;
+                }
+                ui.label(
+                    RichText::new(antigravity_status_label(quota, language))
+                        .size(10.5)
+                        .color(if quota.refreshing {
+                            palette.antigravity_accent
+                        } else {
+                            status_color(quota.status, palette)
+                        }),
+                );
+            });
+        });
+
+        ui.add_space(10.0);
+
+        egui::ScrollArea::vertical()
+            .id_salt("antigravity_details_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                draw_antigravity_quota_panel(ui, quota, language, palette);
+                ui.add_space(8.0);
+                draw_antigravity_api_links_panel(ui, language, palette);
+                ui.add_space(8.0);
+                draw_antigravity_context_cache_panel(ui, usage, language, palette);
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new(match language {
+                        Language::Japanese => {
+                            "ローカルログは通信なしで10秒ごとに更新。クォータは会話が進んだとき（最短2分間隔）・リセット時刻通過後・手動更新時のみ公式 agy CLI を実行します（放置時は通信なし）。"
+                        }
+                        Language::English => {
+                            "Local logs refresh every 10s offline. Official agy CLI runs only on new conversation activity (min 2m gap), after a reset boundary, or on manual refresh (no polling while idle)."
+                        }
+                    })
+                    .size(10.0)
+                    .color(palette.text_subtle),
+                );
+                ui.add_space(4.0);
+            });
+    });
+}
+
+fn draw_antigravity_card_frame(
+    ui: &mut egui::Ui,
+    palette: Palette,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) {
+    egui::Frame::NONE
+        .fill(palette.card_bg)
+        .stroke(Stroke::new(1.0_f32, palette.card_stroke))
+        .corner_radius(10.0)
+        .inner_margin(egui::Margin::symmetric(12, 10))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            add_contents(ui);
+        });
+}
+
+fn draw_antigravity_quota_panel(
+    ui: &mut egui::Ui,
+    quota: &AntigravityQuotaState,
+    language: Language,
+    palette: Palette,
+) {
+    draw_antigravity_card_frame(ui, palette, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(match language {
+                    Language::Japanese => "クォータ残量",
+                    Language::English => "Quota remaining",
+                })
+                .size(12.5)
+                .strong()
+                .color(palette.text_main),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let sub = if quota.refreshing {
+                    match language {
+                        Language::Japanese => "取得中…".to_owned(),
+                        Language::English => "Fetching…".to_owned(),
+                    }
+                } else {
+                    last_updated_text(quota.content.as_ref().map(|c| c.fetched_at), language)
+                };
+                ui.label(RichText::new(sub).size(10.5).color(palette.text_muted));
+            });
+        });
+
+        if let Some(err) = &quota.error {
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(match language {
+                    Language::Japanese => format!("クォータ取得エラー: {err}"),
+                    Language::English => format!("Quota fetch error: {err}"),
+                })
+                .size(10.5)
+                .color(palette.error_red),
+            );
+        }
+        if let Some(wait) = quota.cooldown_seconds {
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(match language {
+                    Language::Japanese => format!("手動更新の待機中です（あと {wait} 秒）。"),
+                    Language::English => format!("Manual refresh cooldown ({wait}s left)."),
+                })
+                .size(10.5)
+                .color(palette.warning_amber),
+            );
+        }
+
+        ui.add_space(6.0);
+
+        let now = unix_now_seconds();
+        if let Some(content) = &quota.content {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Claude / GPT")
+                        .size(12.5)
+                        .strong()
+                        .color(palette.text_main),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(match language {
+                            Language::Japanese => "AGY内 3P枠",
+                            Language::English => "3P in AGY",
+                        })
+                        .size(10.0)
+                        .color(palette.text_muted),
+                    );
+                });
+            });
+            ui.add_space(4.0);
+            draw_antigravity_quota_bar_row(
+                ui,
+                "5h",
+                content.five_hour_remaining,
+                content.five_hour_resets_at,
+                now,
+                language,
+                palette,
+            );
+            ui.add_space(6.0);
+            draw_antigravity_quota_bar_row(
+                ui,
+                match language {
+                    Language::Japanese => "週",
+                    Language::English => "Week",
+                },
+                content.weekly_remaining,
+                content.weekly_resets_at,
+                now,
+                language,
+                palette,
+            );
+        } else {
+            ui.label(
+                RichText::new(match (quota.refreshing, language) {
+                    (true, Language::Japanese) => "公式 agy CLI からクォータを取得中…",
+                    (true, Language::English) => "Fetching quota from official agy CLI…",
+                    (false, Language::Japanese) => {
+                        "クォータ未取得です。「クォータ更新」を押してください。"
+                    }
+                    (false, Language::English) => "Quota not fetched yet. Click Refresh quota.",
+                })
+                .size(11.0)
+                .color(palette.text_muted),
+            );
+        }
+    });
+}
+
+fn draw_antigravity_quota_bar_row(
+    ui: &mut egui::Ui,
+    label: &str,
+    remaining_percent: Option<u8>,
+    resets_at: Option<i64>,
+    now_secs: i64,
+    language: Language,
+    palette: Palette,
+) {
+    let tone = match remaining_percent {
+        Some(pct) if pct >= 50 => palette.accent_green,
+        Some(pct) if pct >= 20 => palette.warning_amber,
+        Some(_) => palette.error_red,
+        None => palette.warning_amber,
+    };
+    let pct_text = remaining_percent
+        .map(|pct| format!("{pct}%"))
+        .unwrap_or_else(|| "--".to_owned());
+
+    ui.horizontal(|ui| {
+        ui.allocate_ui_with_layout(
+            Vec2::new(34.0, 16.0),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.label(RichText::new(label).size(11.5).color(palette.text_muted));
+            },
+        );
+        let pct_width = 40.0;
+        let bar_width = (ui.available_width() - pct_width - 10.0).max(40.0);
+        let (bar_rect, _) = ui.allocate_exact_size(Vec2::new(bar_width, 8.0), Sense::hover());
+        let painter = ui.painter_at(bar_rect);
+        draw_metric_track(
+            &painter,
+            bar_rect,
+            remaining_percent.map(f32::from).unwrap_or(0.0),
+            tone,
+            palette,
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(RichText::new(pct_text).size(11.5).strong().color(tone));
+        });
+    });
+
+    let reset_line = format_antigravity_reset_line(resets_at, now_secs, language);
+    ui.horizontal(|ui| {
+        ui.add_space(38.0);
+        ui.label(
+            RichText::new(reset_line)
+                .size(10.0)
+                .color(palette.text_subtle),
+        );
+    });
+}
+
+fn draw_antigravity_api_links_panel(ui: &mut egui::Ui, language: Language, palette: Palette) {
+    draw_antigravity_card_frame(ui, palette, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("GEMINI API")
+                    .size(11.5)
+                    .strong()
+                    .color(palette.text_muted),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
+                for (label, url) in [
+                    (
+                        match language {
+                            Language::Japanese => "上限 ↗",
+                            Language::English => "Limits ↗",
+                        },
+                        "https://aistudio.google.com/spend",
+                    ),
+                    (
+                        match language {
+                            Language::Japanese => "使用量 ↗",
+                            Language::English => "Usage ↗",
+                        },
+                        "https://aistudio.google.com/usage",
+                    ),
+                    (
+                        match language {
+                            Language::Japanese => "残高・課金 ↗",
+                            Language::English => "Billing ↗",
+                        },
+                        "https://aistudio.google.com/billing",
+                    ),
+                ] {
+                    ui.hyperlink_to(
+                        RichText::new(label)
+                            .size(11.5)
+                            .strong()
+                            .color(palette.antigravity_accent),
+                        url,
+                    );
+                }
+            });
+        });
+    });
+}
+
+fn draw_antigravity_context_cache_panel(
+    ui: &mut egui::Ui,
+    usage: Option<&AntigravityLocalUsage>,
+    language: Language,
+    palette: Palette,
+) {
+    draw_antigravity_card_frame(ui, palette, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(match language {
+                    Language::Japanese => "コンテキスト & キャッシュ",
+                    Language::English => "Context & Cache",
+                })
+                .size(12.5)
+                .strong()
+                .color(palette.text_main),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(
+                    RichText::new(match language {
+                        Language::Japanese => "ローカルログ",
+                        Language::English => "Local logs",
+                    })
+                    .size(10.5)
+                    .color(palette.text_muted),
+                );
+            });
+        });
+
+        let Some(usage) = usage else {
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(match language {
+                    Language::Japanese => "ローカルログを読み込み中…",
+                    Language::English => "Reading local logs…",
+                })
+                .size(11.0)
+                .color(palette.text_muted),
+            );
+            return;
+        };
+
+        let session = usage.latest_session.as_ref();
+        let ctx_tokens = session.map(|s| s.latest_context_tokens).unwrap_or(0);
+        let ctx_pct = session.map(|s| s.context_percent()).unwrap_or(0);
+        let ctx_tone = if ctx_pct < 60 {
+            palette.accent_green
+        } else if ctx_pct < 85 {
+            palette.warning_amber
+        } else {
+            palette.error_red
+        };
+
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(format!("{ctx_pct}%"))
+                    .size(15.0)
+                    .strong()
+                    .color(ctx_tone),
+            );
+            ui.label(
+                RichText::new(format!(
+                    "({} / {})",
+                    format_usage_compact_num(ctx_tokens),
+                    format_usage_compact_num(CONTEXT_LIMIT_ASSUMED)
+                ))
+                .size(11.0)
+                .color(palette.text_muted),
+            );
+            if let Some(model) = session.and_then(|s| s.model.as_deref()) {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    egui::Frame::NONE
+                        .fill(palette.extreme_bg)
+                        .stroke(Stroke::new(1.0_f32, palette.card_stroke))
+                        .corner_radius(6.0)
+                        .inner_margin(egui::Margin::symmetric(6, 2))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(compact_text(model, 24))
+                                    .size(10.5)
+                                    .color(palette.text_muted),
+                            );
+                        });
+                });
+            }
+        });
+
+        ui.add_space(4.0);
+        let (bar_rect, _) =
+            ui.allocate_exact_size(Vec2::new(ui.available_width(), 7.0), Sense::hover());
+        let painter = ui.painter_at(bar_rect);
+        draw_metric_track(&painter, bar_rect, f32::from(ctx_pct), ctx_tone, palette);
+
+        if let Some(git) = &usage.git_status {
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Git").size(11.0).color(palette.text_muted));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let color = if git.clean {
+                        palette.accent_green
+                    } else {
+                        palette.warning_amber
+                    };
+                    ui.label(
+                        RichText::new(format_git_status_full(git, language))
+                            .size(11.0)
+                            .strong()
+                            .color(color),
+                    );
+                });
+            });
+        }
+
+        ui.add_space(8.0);
+        ui.columns(2, |columns| {
+            draw_cache_stat_box(
+                &mut columns[0],
+                match language {
+                    Language::Japanese => "cache 直近60分",
+                    Language::English => "cache 60m",
+                },
+                usage.window.cache_hit_rate(),
+                Some((
+                    usage.window.cache_read_tokens,
+                    usage.window.fresh_input_tokens,
+                )),
+                language,
+                palette,
+            );
+            draw_cache_stat_box(
+                &mut columns[1],
+                match language {
+                    Language::Japanese => "cache セッション",
+                    Language::English => "cache session",
+                },
+                session.and_then(|s| s.totals.cache_hit_rate()),
+                session.map(|s| (s.totals.cache_read_tokens, s.totals.fresh_input_tokens)),
+                language,
+                palette,
+            );
+        });
+
+        ui.add_space(8.0);
+        draw_kv_summary_row(
+            ui,
+            match language {
+                Language::Japanese => "直近60分 合計",
+                Language::English => "60m total",
+            },
+            &format_token_summary_value(
+                usage.window.total_tokens,
+                usage.window.output_tokens,
+                usage.window.turns,
+                language,
+            ),
+            palette,
+        );
+        if let Some(session) = session {
+            let label = match language {
+                Language::Japanese => format!("最新セッション ({})", session.source),
+                Language::English => format!("Latest session ({})", session.source),
+            };
+            draw_kv_summary_row(
+                ui,
+                &label,
+                &format_token_summary_value(
+                    session.totals.total_tokens,
+                    session.totals.output_tokens,
+                    session.totals.turns,
+                    language,
+                ),
+                palette,
+            );
+        }
+
+        if !usage.by_model.is_empty() {
+            ui.add_space(6.0);
+            ui.separator();
+            ui.add_space(4.0);
+            for item in &usage.by_model {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(compact_text(&item.model, 26))
+                            .size(10.5)
+                            .color(palette.text_muted),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let summary = format!(
+                            "{} · cache {}",
+                            format_usage_compact_num(item.totals.total_tokens),
+                            format_rate_percent(item.totals.cache_hit_rate())
+                        );
+                        ui.label(RichText::new(summary).size(10.5).color(palette.text_main));
+                    });
+                });
+            }
+        }
+    });
+}
+
+fn draw_cache_stat_box(
+    ui: &mut egui::Ui,
+    label: &str,
+    rate: Option<f64>,
+    read_fresh: Option<(u64, u64)>,
+    language: Language,
+    palette: Palette,
+) {
+    let tone = match rate {
+        Some(r) if r * 100.0 >= 80.0 => palette.accent_green,
+        Some(r) if r * 100.0 >= 50.0 => palette.warning_amber,
+        Some(_) => palette.error_red,
+        None => palette.warning_amber,
+    };
+    egui::Frame::NONE
+        .fill(palette.extreme_bg)
+        .stroke(Stroke::new(1.0_f32, palette.card_stroke))
+        .corner_radius(8.0)
+        .inner_margin(egui::Margin::symmetric(9, 7))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new(label).size(10.5).color(palette.text_muted));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                ui.label(
+                    RichText::new(format_rate_percent(rate))
+                        .size(16.0)
+                        .strong()
+                        .color(tone),
+                );
+            });
+            let sub = match (read_fresh, language) {
+                (Some((read, fresh)), Language::Japanese) => format!(
+                    "読 {} / 新 {}",
+                    format_usage_compact_num(read),
+                    format_usage_compact_num(fresh)
+                ),
+                (Some((read, fresh)), Language::English) => format!(
+                    "read {} / new {}",
+                    format_usage_compact_num(read),
+                    format_usage_compact_num(fresh)
+                ),
+                (None, Language::Japanese) => "データなし".to_owned(),
+                (None, Language::English) => "No data".to_owned(),
+            };
+            ui.label(RichText::new(sub).size(10.0).color(palette.text_subtle));
+        });
+}
+
+fn draw_kv_summary_row(ui: &mut egui::Ui, label: &str, value: &str, palette: Palette) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(label).size(11.0).color(palette.text_muted));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(
+                RichText::new(value)
+                    .size(11.0)
+                    .strong()
+                    .color(palette.text_main),
+            );
+        });
+    });
+}
+
+fn format_usage_compact_num(n: u64) -> String {
+    if n >= 1_000_000 {
+        format!("{:.1}M", n as f64 / 1_000_000.0)
+    } else if n >= 1_000 {
+        format!("{}k", ((n as f64) / 1_000.0).round() as u64)
+    } else {
+        n.to_string()
+    }
+}
+
+fn format_rate_percent(rate: Option<f64>) -> String {
+    match rate {
+        Some(value) if value.is_finite() => format!("{}%", (value * 100.0).round() as i64),
+        _ => "--".to_owned(),
+    }
+}
+
+fn format_token_summary_value(total: u64, output: u64, turns: u64, language: Language) -> String {
+    let total_str = format_usage_compact_num(total);
+    let out_str = format_usage_compact_num(output);
+    match language {
+        Language::Japanese => format!("{total_str} (出 {out_str} / {turns}t)"),
+        Language::English => format!("{total_str} (out {out_str} / {turns}t)"),
+    }
+}
+
+fn format_git_sync(git: &AntigravityGitStatus) -> String {
+    let mut parts = Vec::new();
+    if git.ahead > 0 {
+        parts.push(format!("↑{}", git.ahead));
+    }
+    if git.behind > 0 {
+        parts.push(format!("↓{}", git.behind));
+    }
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!(" {}", parts.join(" "))
+    }
+}
+
+fn format_git_status_full(git: &AntigravityGitStatus, language: Language) -> String {
+    let sync = format_git_sync(git);
+    match (git.clean, language) {
+        (true, Language::Japanese) => format!("{} · クリーン{sync}", git.branch),
+        (false, Language::Japanese) => {
+            format!("{} · {}件変更{sync}", git.branch, git.changed_files)
+        }
+        (true, Language::English) => format!("{} · clean{sync}", git.branch),
+        (false, Language::English) => {
+            format!("{} · {} changed{sync}", git.branch, git.changed_files)
+        }
+    }
+}
+
+fn format_git_status_short(git: &AntigravityGitStatus, language: Language) -> String {
+    let sync = format_git_sync(git);
+    match (git.clean, language) {
+        (true, Language::Japanese) => format!("Git {} ✓{sync}", git.branch),
+        (false, Language::Japanese) => {
+            format!("Git {} ({}変更){sync}", git.branch, git.changed_files)
+        }
+        (true, Language::English) => format!("Git {} ✓{sync}", git.branch),
+        (false, Language::English) => {
+            format!("Git {} ({} mod){sync}", git.branch, git.changed_files)
+        }
+    }
+}
+
+fn format_antigravity_reset_line(
+    resets_at: Option<i64>,
+    now_secs: i64,
+    language: Language,
+) -> String {
+    let Some(resets_at) = resets_at else {
+        return match language {
+            Language::Japanese => "リセット時刻不明",
+            Language::English => "Reset time unknown",
+        }
+        .to_owned();
+    };
+    let diff = resets_at - now_secs;
+    if diff <= 0 {
+        return match language {
+            Language::Japanese => "リセット済み（更新待ち）",
+            Language::English => "Reset passed (awaiting refresh)",
+        }
+        .to_owned();
+    }
+    let relative = format_relative_duration(diff, language);
+    let (exact, _) = format_unix_local(resets_at);
+    // Shorten "YYYY-MM-DD HH:MM" to "MM/DD HH:MM" to match the compact Usage pane style.
+    let short_local = exact
+        .get(5..)
+        .map(|rest| rest.replacen('-', "/", 1))
+        .unwrap_or(exact);
+    format!("{relative} ({short_local})")
 }
 
 fn draw_codex_limits_panel(
@@ -3352,6 +4804,39 @@ mod preference_tests {
         assert_eq!(
             AssistantChoice::Claude.resolve(Assistant::Codex),
             Assistant::Claude
+        );
+        assert_eq!(
+            AssistantChoice::Auto.resolve(Assistant::Antigravity),
+            Assistant::Antigravity
+        );
+        assert_eq!(
+            AssistantChoice::Antigravity.resolve(Assistant::Codex),
+            Assistant::Antigravity
+        );
+        assert_eq!(
+            UiPreferences::from_json(r#"{"assistant":"antigravity"}"#)
+                .map(|preferences| preferences.assistant),
+            Some(AssistantChoice::Antigravity)
+        );
+    }
+
+    #[test]
+    fn closes_external_detail_windows_when_active_assistant_changes() {
+        assert_eq!(
+            details_open_for_assistant(Assistant::Codex, true, true),
+            (true, false)
+        );
+        assert_eq!(
+            details_open_for_assistant(Assistant::Antigravity, true, true),
+            (false, true)
+        );
+        assert_eq!(
+            details_open_for_assistant(Assistant::Claude, true, true),
+            (false, false)
+        );
+        assert_eq!(
+            details_open_for_assistant(Assistant::Antigravity, false, false),
+            (false, false)
         );
     }
 

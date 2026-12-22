@@ -8,12 +8,14 @@
 pub enum Assistant {
     Codex,
     Claude,
+    Antigravity,
 }
 
 pub fn classify_bundle_id(bundle_id: &str) -> Option<Assistant> {
     match bundle_id {
         "com.openai.codex" | "com.openai.chat" => Some(Assistant::Codex),
         id if id.starts_with("com.anthropic.claude") => Some(Assistant::Claude),
+        "com.google.antigravity" => Some(Assistant::Antigravity),
         _ => None,
     }
 }
@@ -52,6 +54,11 @@ mod tests {
             classify_bundle_id("com.anthropic.claudefordesktop"),
             Some(Assistant::Claude)
         );
+        assert_eq!(
+            classify_bundle_id("com.google.antigravity"),
+            Some(Assistant::Antigravity)
+        );
+        assert_eq!(classify_bundle_id("com.google.antigravity.helper"), None);
         assert_eq!(classify_bundle_id("com.apple.Terminal"), None);
         assert_eq!(classify_bundle_id("com.anthropic.other"), None);
     }
