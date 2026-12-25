@@ -9,7 +9,7 @@ usage() {
         '' \
         'Builds and installs Mini System Monitor.app at the exact destination.' \
         'Without --replace, an existing destination is never changed.' \
-        'With --replace, the previous app is preserved beside the destination.'
+        'With --replace, the previous app is moved to Trash after the new app is verified.'
 }
 
 fail() {
@@ -52,7 +52,7 @@ destination_name="$(basename "$destination")"
 destination_parent="$(cd "$destination_parent" && pwd -P)"
 destination="$destination_parent/$destination_name"
 
-for tool in cargo codesign date mktemp mv; do
+for tool in cargo codesign date mktemp mv trash; do
     command -v "$tool" >/dev/null 2>&1 || fail "required tool is unavailable: $tool"
 done
 
@@ -78,6 +78,7 @@ fi
 
 stage_dir="$(mktemp -d /private/tmp/mini-system-monitor-install.XXXXXX)"
 previous_app=""
+previous_app_name=""
 cleanup() {
     status=$?
     if [[ "$status" -ne 0 && -n "$previous_app" && -e "$previous_app" && ! -e "$destination" ]]; then
@@ -96,7 +97,8 @@ built_app="$stage_dir/output/Mini System Monitor.app"
 
 if [[ -e "$destination" ]]; then
     timestamp="$(date +%Y%m%d-%H%M%S)"
-    previous_app="$destination_parent/Mini System Monitor.previous-$timestamp-$$.app"
+    previous_app_name="Mini System Monitor.previous-$timestamp-$$.app"
+    previous_app="$destination_parent/$previous_app_name"
     [[ ! -e "$previous_app" ]] || fail "backup destination already exists: $previous_app"
     mv "$destination" "$previous_app"
 fi
@@ -108,13 +110,21 @@ if ! codesign --verify --deep --strict "$destination"; then
     if [[ -n "$previous_app" && -e "$previous_app" ]]; then
         mv "$previous_app" "$destination"
         previous_app=""
+        previous_app_name=""
     fi
     fail "installed app failed signature verification"
 fi
 
+if [[ -n "$previous_app" && -e "$previous_app" ]]; then
+    if ! trash -s "$previous_app"; then
+        fail "installed and verified $destination, but failed to move previous app to Trash: $previous_app"
+    fi
+    previous_app=""
+fi
+
 printf 'Installed and verified: %s\n' "$destination"
-if [[ -n "$previous_app" ]]; then
-    printf 'Previous app preserved: %s\n' "$previous_app"
+if [[ -n "$previous_app_name" ]]; then
+    printf 'Previous app moved to Trash: %s\n' "$previous_app_name"
 fi
 
 trap - EXIT INT HUP TERM
