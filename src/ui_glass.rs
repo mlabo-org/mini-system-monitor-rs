@@ -211,7 +211,7 @@ pub fn paint_content_card(painter: &egui::Painter, rect: Rect, radius: f32, pale
     painter.rect_filled(rect, radius, palette.card_bg);
 
     // Subtle glass-like top highlight band kept strictly inside the rounded corners.
-    let top_inset = (radius * 0.75).min(rect.width() * 0.3);
+    let top_inset = radius.min(rect.width() * 0.35);
     let sheen_height = (rect.height() * 0.16).clamp(10.0, 22.0);
     let sheen_rect = Rect::from_min_max(
         Pos2::new(rect.left() + top_inset, rect.top() + 1.0),
@@ -287,10 +287,13 @@ pub fn paint_glass_surface(
     }
 
     // Upper-half specular sheen inside the capsule without clipping issues.
-    let sheen_inset_x = (radius * 0.78).min(rect.width() * 0.3);
+    let sheen_inset_x = radius.min(rect.width() * 0.35);
     let sheen_rect = Rect::from_min_max(
         Pos2::new(rect.left() + sheen_inset_x, rect.top() + 1.0),
-        Pos2::new(rect.right() - sheen_inset_x, rect.center().y),
+        Pos2::new(
+            rect.right() - sheen_inset_x,
+            rect.top() + rect.height() * 0.38,
+        ),
     );
     paint_vertical_fade_strip(
         painter,
@@ -481,6 +484,147 @@ pub fn draw_glass_button(
     response
 }
 
+/// Draws a compact, clean macOS-style vertical stepper (`▲` / `▼`) matching the
+/// exact height of neighboring controls, with vector-centered triangles and no
+/// heavy glass sheen so small controls stay crisp and level. Returns `+1`, `-1`,
+/// or `0`.
+pub fn draw_glass_stepper(
+    ui: &mut egui::Ui,
+    can_increment: bool,
+    can_decrement: bool,
+    tooltip_increment: &str,
+    tooltip_decrement: &str,
+    height: f32,
+    palette: Palette,
+) -> i8 {
+    let width = 18.0;
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+    let mid_y = rect.center().y;
+    let top_rect = Rect::from_min_max(rect.left_top(), Pos2::new(rect.right(), mid_y));
+    let bottom_rect = Rect::from_min_max(Pos2::new(rect.left(), mid_y), rect.right_bottom());
+
+    let top_resp = ui
+        .interact(
+            top_rect,
+            ui.make_persistent_id("glass_stepper_inc"),
+            if can_increment {
+                Sense::click()
+            } else {
+                Sense::hover()
+            },
+        )
+        .on_hover_text(tooltip_increment);
+    let top_resp = if can_increment {
+        top_resp.on_hover_cursor(CursorIcon::PointingHand)
+    } else {
+        top_resp
+    };
+
+    let bottom_resp = ui
+        .interact(
+            bottom_rect,
+            ui.make_persistent_id("glass_stepper_dec"),
+            if can_decrement {
+                Sense::click()
+            } else {
+                Sense::hover()
+            },
+        )
+        .on_hover_text(tooltip_decrement);
+    let bottom_resp = if can_decrement {
+        bottom_resp.on_hover_cursor(CursorIcon::PointingHand)
+    } else {
+        bottom_resp
+    };
+
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter_at(rect);
+        let radius = 5.0_f32;
+        painter.rect_filled(rect, radius, palette.card_bg);
+
+        if can_increment && top_resp.hovered() {
+            painter.rect_filled(
+                top_rect,
+                CornerRadius {
+                    nw: radius as u8,
+                    ne: radius as u8,
+                    sw: 0,
+                    se: 0,
+                },
+                palette.glass_fill_hover,
+            );
+        }
+        if can_decrement && bottom_resp.hovered() {
+            painter.rect_filled(
+                bottom_rect,
+                CornerRadius {
+                    nw: 0,
+                    ne: 0,
+                    sw: radius as u8,
+                    se: radius as u8,
+                },
+                palette.glass_fill_hover,
+            );
+        }
+
+        painter.rect_stroke(
+            rect,
+            radius,
+            Stroke::new(1.0_f32, palette.glass_stroke),
+            StrokeKind::Inside,
+        );
+        painter.line_segment(
+            [
+                Pos2::new(rect.left() + 1.0, mid_y),
+                Pos2::new(rect.right() - 1.0, mid_y),
+            ],
+            Stroke::new(0.75_f32, palette.glass_stroke),
+        );
+
+        let half_w = 3.0_f32;
+        let half_h = 2.0_f32;
+        let up_c = Pos2::new(top_rect.center().x, top_rect.center().y + 0.25);
+        let up_color = if can_increment {
+            palette.text_main
+        } else {
+            palette.text_subtle
+        };
+        painter.add(Shape::convex_polygon(
+            vec![
+                Pos2::new(up_c.x, up_c.y - half_h),
+                Pos2::new(up_c.x + half_w, up_c.y + half_h),
+                Pos2::new(up_c.x - half_w, up_c.y + half_h),
+            ],
+            up_color,
+            Stroke::NONE,
+        ));
+
+        let dn_c = Pos2::new(bottom_rect.center().x, bottom_rect.center().y - 0.25);
+        let dn_color = if can_decrement {
+            palette.text_main
+        } else {
+            palette.text_subtle
+        };
+        painter.add(Shape::convex_polygon(
+            vec![
+                Pos2::new(dn_c.x - half_w, dn_c.y - half_h),
+                Pos2::new(dn_c.x + half_w, dn_c.y - half_h),
+                Pos2::new(dn_c.x, dn_c.y + half_h),
+            ],
+            dn_color,
+            Stroke::NONE,
+        ));
+    }
+
+    if can_increment && top_resp.clicked() {
+        1
+    } else if can_decrement && bottom_resp.clicked() {
+        -1
+    } else {
+        0
+    }
+}
+
 /// Draws a single concentric segment inside a Liquid Glass segmented control.
 pub fn draw_glass_segment_item(
     ui: &mut egui::Ui,
@@ -552,10 +696,13 @@ fn collect_glass_tray_shapes(shapes: &mut Vec<Shape>, rect: Rect, radius: f32, p
     shapes.push(Shape::rect_filled(shadow_rect, radius, palette.card_shadow));
     shapes.push(Shape::rect_filled(rect, radius, palette.glass_fill));
 
-    let sheen_inset_x = (radius * 0.78).min(rect.width() * 0.3);
+    let sheen_inset_x = radius.min(rect.width() * 0.35);
     let sheen_rect = Rect::from_min_max(
         Pos2::new(rect.left() + sheen_inset_x, rect.top() + 1.0),
-        Pos2::new(rect.right() - sheen_inset_x, rect.center().y),
+        Pos2::new(
+            rect.right() - sheen_inset_x,
+            rect.top() + rect.height() * 0.38,
+        ),
     );
     if sheen_rect.width() > 0.0 && sheen_rect.height() > 0.0 {
         let top = fade_alpha_only(palette.glass_sheen_rgb, palette.glass_sheen_alpha * 0.85);
@@ -634,7 +781,7 @@ fn collect_content_card_shapes(shapes: &mut Vec<Shape>, rect: Rect, radius: f32,
     shapes.push(Shape::rect_filled(shadow_rect, radius, palette.card_shadow));
     shapes.push(Shape::rect_filled(rect, radius, palette.card_bg));
 
-    let top_inset = (radius * 0.75).min(rect.width() * 0.3);
+    let top_inset = radius.min(rect.width() * 0.35);
     let sheen_height = (rect.height() * 0.14).clamp(10.0, 20.0);
     let sheen_rect = Rect::from_min_max(
         Pos2::new(rect.left() + top_inset, rect.top() + 1.0),

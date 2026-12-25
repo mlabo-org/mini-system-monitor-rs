@@ -35,9 +35,9 @@ use token_usage::{TokenUsageSampler, TokenUsageState};
 use ui_glass::{
     CONTROL_TRAY_INSET, CONTROL_TRAY_RADIUS, DETAIL_CARD_PAD_X, DETAIL_CARD_PAD_Y,
     DETAIL_CARD_RADIUS, MAIN_CARD_RADIUS, Palette, apply_widget_visuals, concentric_radius,
-    draw_content_card_frame, draw_glass_button, draw_glass_segment_item, draw_glass_tray,
-    fade_alpha_only, paint_canvas_backdrop, paint_content_card, paint_glass_surface,
-    paint_glass_track, paint_scroll_edge_fade,
+    draw_content_card_frame, draw_glass_button, draw_glass_segment_item, draw_glass_stepper,
+    draw_glass_tray, fade_alpha_only, paint_canvas_backdrop, paint_content_card,
+    paint_glass_surface, paint_glass_track, paint_scroll_edge_fade,
 };
 
 const APP_TITLE: &str = "システムモニター";
@@ -1103,16 +1103,26 @@ fn draw_preferences(
     palette: Palette,
 ) -> bool {
     let previous = *preferences;
+    let control_height = 22.0;
     draw_glass_tray(
         ui,
         CONTROL_TRAY_RADIUS,
         egui::Margin::symmetric(8, 4),
         palette,
         |ui| {
-            ui.spacing_mut().item_spacing = Vec2::new(4.0, 2.0);
-            ui.spacing_mut().button_padding = Vec2::new(6.0, 2.0);
+            // Unify text size and control height inside the preferences tray so
+            // labels, ComboBoxes, DragValue, stepper, and confirm button sit on
+            // one level baseline.
+            let style = ui.style_mut();
+            let bar_font = FontId::proportional(11.5);
+            style.text_styles.insert(TextStyle::Body, bar_font.clone());
+            style.text_styles.insert(TextStyle::Button, bar_font);
+            style.spacing.item_spacing = Vec2::new(5.0, 0.0);
+            style.spacing.button_padding = Vec2::new(7.0, 2.0);
+            style.spacing.interact_size.y = control_height;
+
             ui.allocate_ui_with_layout(
-                Vec2::new(ui.available_width(), 24.0),
+                Vec2::new(ui.available_width(), control_height),
                 egui::Layout::left_to_right(egui::Align::Center),
                 |ui| {
                     ui.label(
@@ -1124,7 +1134,8 @@ fn draw_preferences(
                         .color(palette.text_muted),
                     );
                     egui::ComboBox::from_id_salt("language_preference")
-                        .width(72.0)
+                        .width(68.0)
+                        .height(120.0)
                         .selected_text(language_choice_label(preferences.language, language))
                         .show_ui(ui, |ui| {
                             for choice in [
@@ -1140,6 +1151,7 @@ fn draw_preferences(
                             }
                         });
 
+                    ui.add_space(4.0);
                     ui.label(
                         RichText::new(match language {
                             Language::Japanese => "テーマ",
@@ -1149,7 +1161,8 @@ fn draw_preferences(
                         .color(palette.text_muted),
                     );
                     egui::ComboBox::from_id_salt("theme_preference")
-                        .width(64.0)
+                        .width(66.0)
+                        .height(120.0)
                         .selected_text(theme_choice_label(preferences.theme, language))
                         .show_ui(ui, |ui| {
                             for choice in
@@ -1163,6 +1176,7 @@ fn draw_preferences(
                             }
                         });
 
+                    ui.add_space(4.0);
                     ui.label(
                         RichText::new(match language {
                             Language::Japanese => "文字",
@@ -1171,86 +1185,65 @@ fn draw_preferences(
                         .size(11.0)
                         .color(palette.text_muted),
                     );
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 2.0;
-                        ui.add_sized(
-                            [50.0, 22.0],
-                            egui::DragValue::new(draft_font_size_points)
-                                .range(UI_FONT_SIZE_MIN_POINTS..=UI_FONT_SIZE_MAX_POINTS)
-                                .speed(1.0)
-                                .fixed_decimals(0)
-                                .max_decimals(0)
-                                .suffix(" pt"),
-                        )
-                        .on_hover_text(match language {
-                            Language::Japanese => "UI文字サイズ（10〜32 pt、1 pt刻み）",
-                            Language::English => "UI text size (10–32 pt, 1 pt steps)",
-                        });
+                    ui.add_sized(
+                        [46.0, control_height],
+                        egui::DragValue::new(draft_font_size_points)
+                            .range(UI_FONT_SIZE_MIN_POINTS..=UI_FONT_SIZE_MAX_POINTS)
+                            .speed(1.0)
+                            .fixed_decimals(0)
+                            .max_decimals(0)
+                            .suffix(" pt"),
+                    )
+                    .on_hover_text(match language {
+                        Language::Japanese => "UI文字サイズ（10〜32 pt、1 pt刻み）",
+                        Language::English => "UI text size (10–32 pt, 1 pt steps)",
+                    });
 
-                        ui.vertical(|ui| {
-                            ui.spacing_mut().item_spacing.y = 1.0;
-                            ui.spacing_mut().button_padding = Vec2::ZERO;
+                    let step = draw_glass_stepper(
+                        ui,
+                        *draft_font_size_points < UI_FONT_SIZE_MAX_POINTS,
+                        *draft_font_size_points > UI_FONT_SIZE_MIN_POINTS,
+                        match language {
+                            Language::Japanese => "文字サイズを1 pt大きくする",
+                            Language::English => "Increase text size by 1 pt",
+                        },
+                        match language {
+                            Language::Japanese => "文字サイズを1 pt小さくする",
+                            Language::English => "Decrease text size by 1 pt",
+                        },
+                        control_height,
+                        palette,
+                    );
+                    if step > 0 {
+                        *draft_font_size_points = increment_ui_font_size(*draft_font_size_points);
+                    } else if step < 0 {
+                        *draft_font_size_points = decrement_ui_font_size(*draft_font_size_points);
+                    }
 
-                            if ui
-                                .add_enabled(
-                                    *draft_font_size_points < UI_FONT_SIZE_MAX_POINTS,
-                                    egui::Button::new(RichText::new("▲").size(7.0))
-                                        .corner_radius(3.0)
-                                        .min_size(Vec2::new(18.0, 10.5)),
-                                )
-                                .on_hover_text(match language {
-                                    Language::Japanese => "文字サイズを1 pt大きくする",
-                                    Language::English => "Increase text size by 1 pt",
-                                })
-                                .clicked()
-                            {
-                                *draft_font_size_points =
-                                    increment_ui_font_size(*draft_font_size_points);
+                    let has_pending_change =
+                        preferences.font_size_points != *draft_font_size_points;
+                    let (button_text, prominent_fill, tooltip) =
+                        match (has_pending_change, language) {
+                            (true, Language::Japanese) => (
+                                "確定",
+                                Some(palette.codex_accent),
+                                "未確定の文字サイズを適用する",
+                            ),
+                            (true, Language::English) => (
+                                "Apply",
+                                Some(palette.codex_accent),
+                                "Apply the pending text size",
+                            ),
+                            (false, Language::Japanese) => ("確定済", None, "文字サイズは適用済み"),
+                            (false, Language::English) => {
+                                ("Applied", None, "The text size is applied")
                             }
-
-                            if ui
-                                .add_enabled(
-                                    *draft_font_size_points > UI_FONT_SIZE_MIN_POINTS,
-                                    egui::Button::new(RichText::new("▼").size(7.0))
-                                        .corner_radius(3.0)
-                                        .min_size(Vec2::new(18.0, 10.5)),
-                                )
-                                .on_hover_text(match language {
-                                    Language::Japanese => "文字サイズを1 pt小さくする",
-                                    Language::English => "Decrease text size by 1 pt",
-                                })
-                                .clicked()
-                            {
-                                *draft_font_size_points =
-                                    decrement_ui_font_size(*draft_font_size_points);
-                            }
-                        });
-
-                        let has_pending_change =
-                            preferences.font_size_points != *draft_font_size_points;
-                        let (button_text, prominent_fill, tooltip) =
-                            match (has_pending_change, language) {
-                                (true, Language::Japanese) => (
-                                    "確定",
-                                    Some(palette.codex_accent),
-                                    "未確定の文字サイズを適用する",
-                                ),
-                                (true, Language::English) => (
-                                    "Apply",
-                                    Some(palette.codex_accent),
-                                    "Apply the pending text size",
-                                ),
-                                (false, Language::Japanese) => {
-                                    ("確定済", None, "文字サイズは適用済み")
-                                }
-                                (false, Language::English) => {
-                                    ("Applied", None, "The text size is applied")
-                                }
-                            };
+                        };
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if draw_glass_button(
                             ui,
                             button_text,
-                            Vec2::new(56.0, 22.0),
+                            Vec2::new(56.0, control_height),
                             11.0,
                             has_pending_change,
                             false,
