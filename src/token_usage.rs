@@ -49,9 +49,6 @@ impl TokenTotals {
 pub struct TokenUsageState {
     pub totals: Option<TokenTotals>,
     pub partial: bool,
-    /// Cache-write input tokens, reported separately only by providers which
-    /// bill them as a distinct part of input.
-    pub cache_write: Option<u64>,
 }
 
 #[derive(Deserialize, Default)]
@@ -150,7 +147,6 @@ impl TokenUsageSampler {
             return TokenUsageState {
                 totals: None,
                 partial: true,
-                cache_write: None,
             };
         };
         let cutoff = now_secs.saturating_sub(WINDOW);
@@ -218,7 +214,6 @@ impl TokenUsageSampler {
         TokenUsageState {
             totals: available.then_some(totals),
             partial: partial || !available,
-            cache_write: None,
         }
     }
 }

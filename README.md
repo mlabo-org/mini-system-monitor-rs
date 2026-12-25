@@ -3,21 +3,19 @@
 [English](README.md) | [日本語](README.ja.md)
 
 Native macOS system monitor written in Rust with `eframe/egui`. It combines
-local CPU and memory metrics with Codex, Claude Code, and Google Antigravity
-usage in a compact desktop window, plus Codex service-tier controls, RESET
-credit management, and an Antigravity details window.
-The usage card follows whichever of the ChatGPT/Codex, Claude, or Antigravity
-apps is in front, or can be pinned to any one of them.
+local CPU and memory metrics with Codex and Google Antigravity usage in a
+compact desktop window, plus Codex service-tier controls, RESET credit
+management, and an Antigravity details window.
+The usage card follows whichever of the ChatGPT/Codex or Antigravity apps is in
+front, or can be pinned to either one.
 
 ## Project status
 
 This is an independent, unofficial utility and is not affiliated with or
-endorsed by OpenAI, Anthropic, or Google. Its Codex integration depends on the
-local `codex app-server` interface, its Claude integration reads local Claude
-Code transcript files and an undocumented Anthropic usage endpoint, and its
-Antigravity integration reads local transcript logs and invokes the official
-`agy` CLI (`agy usage --json`); any of these may need updates when those tools
-change.
+endorsed by OpenAI or Google. Its Codex integration depends on the local
+`codex app-server` interface, and its Antigravity integration reads local
+transcript logs and invokes the official `agy` CLI (`agy usage --json`); either
+of these may need updates when those tools change.
 
 ## Features
 
@@ -36,11 +34,11 @@ persisted.
 The display mode can be toggled from the monitor surface and starts in full mode
 on each launch.
 
-### Codex, Claude, and Antigravity views
+### Codex and Antigravity views
 
-- `View: Auto / Codex / Claude / AGY` switch below the usage card
-- Auto follows the frontmost app: ChatGPT/Codex shows Codex, Claude shows
-  Claude, and Antigravity (`com.google.antigravity`) shows AGY
+- `View: Auto / Codex / AGY` switch below the usage card
+- Auto follows the frontmost app: ChatGPT/Codex shows Codex and Antigravity
+  (`com.google.antigravity`) shows AGY
 - Other apps (such as a terminal) and the monitor itself keep the previous view
 - The current view is shown next to the switch as auto or pinned
 - The compact mode's third column follows the same view
@@ -49,8 +47,8 @@ on each launch.
   controls or Antigravity details) closes automatically
 
 Detection reads only the frontmost app's bundle identifier every 0.5 seconds and
-needs no Accessibility permission. When you use `claude`, `codex`, or `agy` in a
-terminal, the terminal is in front, so pin the view you want instead.
+needs no Accessibility permission. When you use `codex` or `agy` in a terminal,
+the terminal is in front, so pin the view you want instead.
 
 ### Antigravity usage
 
@@ -65,13 +63,6 @@ terminal, the terminal is in front, so pin the view you want instead.
   top-4 model usage breakdown, and active workspace Git status
 - A separate, resizable Antigravity details window with manual quota refresh and
   quick links to Gemini API billing, usage, and spend limits
-
-### Claude Code usage
-
-- Claude 5-hour and weekly remaining quota, laid out like the Codex view
-- Last-hour local token total, input/output, cache reads with their share of
-  input, and cache writes
-- Token totals count both terminal `claude` and the Claude desktop app's Code tab
 
 ### Codex usage and controls
 
@@ -90,36 +81,6 @@ language. A Mac set to Japan therefore shows `JST`; zones with daylight saving
 time use the abbreviation and offset that apply to the expiry date. UTC is used
 only if local conversion is unavailable.
 
-## Use it alone or with cache-band
-
-The monitor is a complete app on its own. It also serves one optional
-companion, [cache-band](https://github.com/mlabo-org/cache-band), a Claude Code
-mod that shows the prompt-cache read rate above Claude Code's prompt.
-
-| You want | Install | What runs |
-| --- | --- | --- |
-| The monitor window only | This app ([Install](#install-with-codex-or-the-terminal)) | The window. Nothing else; the JSON mode below stays unused. |
-| The window and the band in Claude Code | This app first, then cache-band ([its install steps](https://github.com/mlabo-org/cache-band#install)) | The window when you open it, plus a short `--claude-cache-json` run of this app's executable, started by the mod at the end of each Claude Code turn and every 30 seconds |
-| The band only | Both, as in the row above | The same short runs; the window can stay closed |
-
-For band users:
-
-- cache-band runs this app's executable itself, so the window does not need to
-  be open. Each run prints one line of JSON and exits in well under a second;
-  it does not open a window and does not touch the running app.
-- The band's `session` and `all 60m` figures come from the same code as the
-  Claude view's last-hour figures, so the band and the window agree.
-- cache-band looks for the executable at
-  `/Applications/Mini System Monitor.app/Contents/MacOS/mini-system-monitor-rs`.
-  If you install the app elsewhere, set cache-band's `monitorPath` option to
-  the executable inside your app.
-- The flag exists from commit `30cde93` (2026-10-17). With an older build the
-  band says `Mini System Monitor too old`; update the app with
-  `Scripts/install-app.sh … --replace`. The mod never runs an older build,
-  because it would open its window instead.
-- The JSON format is described in
-  [Reading the numbers from other tools](#reading-the-numbers-from-other-tools).
-
 ## UI preview
 
 Quota, RESET, and token values depend on the signed-in account and local usage;
@@ -130,13 +91,6 @@ the screenshots below show example states.
 <p>
   <img src="docs/images/system-monitor-dark-ja.png" alt="Codex view detected automatically, in Japanese with the dark theme" width="360">
   <img src="docs/images/system-monitor-light-en.png" alt="Codex view detected automatically, in English with the light theme" width="360">
-</p>
-
-### Claude view
-
-<p>
-  <img src="docs/images/claude-usage-dark-ja.png" alt="Claude view detected automatically, in Japanese with the dark theme" width="360">
-  <img src="docs/images/claude-usage-light-en.png" alt="Claude view detected automatically, in English with the light theme" width="360">
 </p>
 
 ### Codex controls
@@ -206,79 +160,6 @@ The nearest-expiring eligible credit is selected. An idempotency journal at
 `~/Library/Application Support/mini-system-monitor-rs/codex-auto-reset.json`
 prevents duplicate consumption across retries or restarts.
 
-## Claude quota
-
-The remaining quota comes from `https://api.anthropic.com/api/oauth/usage`, the
-same undocumented endpoint other open-source Claude usage monitors use. It is not
-part of Anthropic's public API, may change or stop working at any time, and it is
-unconfirmed whether Anthropic's terms allow third-party tools to call it. Use it
-at your own risk.
-
-- The access token is the one Claude Code stores in the login keychain
-  (`Claude Code-credentials`), read with `/usr/bin/security` right before each
-  request.
-- The token is passed to `/usr/bin/curl` on stdin, so it never appears in process
-  arguments. It is kept only in memory and never logged or written, and the app
-  never uses the refresh token itself.
-- A token within a minute of expiry is not used. Claude Code inside the desktop
-  app does not renew this keychain token, so the app hands the renewal to
-  Claude Code, as CodexBar does: it starts `~/.local/bin/claude` in a
-  pseudo-terminal inside its own folder
-  (`~/Library/Application Support/mini-system-monitor-rs/claude-probe`), opens
-  `/status`, and lets Claude Code renew and store the token. The run counts as a
-  renewal only when the keychain item actually changes; otherwise it is retried
-  after 20 seconds, doubling up to 5 minutes.
-- That `claude` run has no tools, MCP servers, hooks, Remote Control, or
-  auto-update, and its session transcript is deleted. On the first run it
-  answers Claude Code's folder-trust question with yes for that folder only.
-- The quota is fetched every 3 minutes, backing off up to 15 minutes after
-  server-side failures. While the token is missing or expired, the keychain is
-  rechecked every 30 seconds. Values kept from an earlier fetch are shown faded.
-  Reset countdowns update locally.
-- Only the 5-hour (`five_hour`) and weekly (`seven_day`) windows are shown.
-
-## Claude Code usage records
-
-The Claude view reads Claude Code transcripts under `CLAUDE_CONFIG_DIR` (default:
-`~/.claude`) in `projects/**/*.jsonl`, including subagent transcripts, and
-refreshes every 5 seconds. Only newly appended lines are read after the first
-pass.
-
-- Each API response records its own `usage`. A streamed response is written as
-  several lines with the same message ID, so each message ID is counted once.
-- Claude reports uncached input, cache reads, and cache writes separately. The
-  displayed input is their sum, and total is input plus output.
-- The cache percentage is cache-read tokens divided by all input tokens. `Write`
-  is cache-creation input.
-- The window is the rolling last 60 minutes by record time. It is not a Claude
-  quota window; remaining quota comes from the endpoint above.
-- claude.ai, regular chats in the Claude app, and other devices leave no local
-  Claude Code transcript and are not counted.
-- Unreadable or malformed records are marked “partial”; a missing directory
-  displays an unavailable state.
-
-The monitor does not modify the transcripts or retain or transmit conversation
-text.
-
-### Reading the numbers from other tools
-
-The same totals can be printed as one line of JSON without opening the window,
-for other local tools such as [cache-band](https://github.com/mlabo-org/cache-band),
-a Claude Code mod that shows the cache rate above the prompt (see
-[Use it alone or with cache-band](#use-it-alone-or-with-cache-band)).
-
-```bash
-"/Applications/Mini System Monitor.app/Contents/MacOS/mini-system-monitor-rs" --claude-cache-json --session <session-id>
-```
-
-- `window` is the same last-60-minutes total as the Claude view (`input` is all
-  input including cache reads and writes; `cache_read` and `cache_write` are
-  parts of it).
-- With `--session`, `session` adds that session's transcript and its subagent
-  transcripts, with no time window. `found` is `false` when no transcript has
-  that ID.
-- Invalid arguments print the usage to standard error and exit with code 2.
-
 ## Antigravity quota and usage records
 
 ### Quota (Gemini and third-party pools)
@@ -329,12 +210,10 @@ temperature. If no valid source is available, the UI shows `温度 --` / `Temp -
 - Xcode Command Line Tools for native linking, bundle validation, and signing
 - A working Codex CLI, Codex app, or ChatGPT app for Codex usage features
 - An authenticated Codex session for account data
-- Claude Code (terminal or the Claude desktop app's Code tab) for Claude usage,
-  signed in with a Claude subscription for the remaining quota
 - Google Antigravity (App or CLI) and a signed-in official `agy` CLI for
   Antigravity usage and quota
 
-The system monitor continues to work when Codex, Claude, or Antigravity data is
+The system monitor continues to work when Codex or Antigravity data is
 unavailable.
 
 Fetch the locked Rust dependencies once after cloning:
@@ -411,10 +290,12 @@ Scripts/install-app.sh \
   --replace
 ```
 
-Replacement preserves the previous app beside the destination as a timestamped
-`Mini System Monitor.previous-*.app` bundle and reports its exact path. The same
-command can be given to Codex after opening the cloned repository. Installation
-changes the selected Applications directory and may require macOS permission.
+Replacement stages the previous app for rollback while installing, then moves it
+to Trash as a timestamped `Mini System Monitor.previous-*.app` bundle once the
+new app passes signature verification, leaving only the current app in the
+destination folder. The same command can be given to Codex after opening the
+cloned repository. Installation changes the selected Applications directory and
+may require macOS permission.
 
 ## Validate
 
@@ -430,32 +311,6 @@ the repository.
 When validating the normal packaged runtime, materialize it and execute the app
 or its bundle executable directly from `dist/Mini System Monitor.app`; do not
 use Cargo as the runtime wrapper.
-
-## Acknowledgements
-
-The Claude quota feature follows the approach that these open-source projects
-worked out and documented openly. Many thanks to their authors for sharing it:
-
-- [claude-usage-bar](https://github.com/hamin-apple/claude-usage-bar) by
-  [@hamin-apple](https://github.com/hamin-apple) — reading Claude Code's
-  keychain token and calling the usage endpoint, and the careful policy of
-  keeping the token in memory only and never refreshing it
-- [claudecodeusage](https://github.com/cmenesese/claudecodeusage) by
-  [@cmenesese](https://github.com/cmenesese) — the keychain and usage-endpoint
-  route, and a polling interval gentle on the endpoint
-
-- [CodexBar](https://github.com/steipete/CodexBar) by
-  [@steipete](https://github.com/steipete) — handing an expired Claude Code
-  sign-in back to the `claude` CLI through `/status` in a pseudo-terminal,
-  verifying the renewal by the keychain change, and the probe's launch options
-  and retry timing
-
-No code was copied from claude-usage-bar or claudecodeusage; this repository
-reimplements their approach in Rust. The sign-in renewal in
-`src/claude_renew.rs` is a Rust port of CodexBar's delegated refresh
-(Copyright (c) 2026 Peter Steinberger, MIT License); its license text is in
-[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). Their work made this
-feature possible.
 
 ## License
 

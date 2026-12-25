@@ -1,8 +1,5 @@
 mod antigravity_quota;
 mod antigravity_usage;
-mod claude_quota;
-mod claude_renew;
-mod claude_usage;
 mod codex_usage;
 mod frontmost;
 mod metrics;
@@ -22,8 +19,6 @@ use antigravity_quota::{
 use antigravity_usage::{
     AntigravityGitStatus, AntigravityLocalUsage, AntigravityUsageSampler, CONTEXT_LIMIT_ASSUMED,
 };
-use claude_quota::{ClaudeQuotaError, ClaudeQuotaPoller, ClaudeQuotaState};
-use claude_usage::ClaudeUsageSampler;
 use codex_usage::{
     CodexActionKind, CodexActivity, CodexControl, CodexServiceTier, CodexUsageContent,
     CodexUsagePoller, CodexUsageState, CodexUsageStatus, QuotaBucket, QuotaWindow, ResetCredit,
@@ -96,15 +91,15 @@ impl ThemeChoice {
 }
 
 /// Which assistant's usage the main window shows. `Auto` follows the frontmost
-/// Codex, Claude, or Antigravity app and keeps the last view while any other
-/// app is in front.
+/// Codex or Antigravity app and keeps the last view while any other app is in
+/// front.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
 enum AssistantChoice {
     #[default]
+    #[serde(alias = "claude")]
     Auto,
     Codex,
-    Claude,
     Antigravity,
 }
 
@@ -113,7 +108,6 @@ impl AssistantChoice {
         match self {
             Self::Auto => detected,
             Self::Codex => Assistant::Codex,
-            Self::Claude => Assistant::Claude,
             Self::Antigravity => Assistant::Antigravity,
         }
     }
@@ -226,7 +220,6 @@ struct Palette {
     text_muted: Color32,
     text_subtle: Color32,
     codex_accent: Color32,
-    claude_accent: Color32,
     antigravity_accent: Color32,
     token_accent: Color32,
     warning_amber: Color32,
@@ -248,7 +241,6 @@ impl Palette {
                 text_muted: Color32::from_rgb(151, 161, 156),
                 text_subtle: Color32::from_rgb(104, 115, 110),
                 codex_accent: Color32::from_rgb(91, 159, 255),
-                claude_accent: Color32::from_rgb(222, 136, 104),
                 antigravity_accent: Color32::from_rgb(76, 204, 178),
                 token_accent: Color32::from_rgb(246, 190, 82),
                 warning_amber: Color32::from_rgb(238, 170, 83),
@@ -266,7 +258,6 @@ impl Palette {
                 text_muted: Color32::from_rgb(94, 106, 100),
                 text_subtle: Color32::from_rgb(128, 139, 133),
                 codex_accent: Color32::from_rgb(34, 103, 198),
-                claude_accent: Color32::from_rgb(176, 84, 52),
                 antigravity_accent: Color32::from_rgb(20, 132, 114),
                 token_accent: Color32::from_rgb(169, 111, 14),
                 warning_amber: Color32::from_rgb(177, 112, 30),
@@ -278,13 +269,6 @@ impl Palette {
 }
 
 fn main() -> eframe::Result<()> {
-    let args: Vec<String> = env::args().skip(1).collect();
-    if args.first().map(String::as_str) == Some("--claude-cache-json") {
-        std::process::exit(claude_usage::print_cache_json(
-            &args[1..],
-            unix_now_seconds(),
-        ));
-    }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size(FULL_WINDOW_SIZE)
@@ -310,10 +294,6 @@ struct MonitorApp {
     codex_rx: Receiver<CodexUsageState>,
     token_usage: Option<TokenUsageState>,
     token_rx: Receiver<TokenUsageState>,
-    claude_quota: ClaudeQuotaState,
-    claude_quota_rx: Receiver<ClaudeQuotaState>,
-    claude_tokens: Option<TokenUsageState>,
-    claude_tokens_rx: Receiver<TokenUsageState>,
     antigravity_quota: AntigravityQuotaState,
     antigravity_quota_rx: Receiver<AntigravityQuotaState>,
     antigravity_usage: Option<AntigravityLocalUsage>,
@@ -408,10 +388,6 @@ impl MonitorApp {
             codex_rx,
             token_usage: None,
             token_rx: start_token_usage_sampler(),
-            claude_quota: ClaudeQuotaState::loading(),
-            claude_quota_rx: start_claude_quota_poller(),
-            claude_tokens: None,
-            claude_tokens_rx: start_claude_usage_sampler(),
             antigravity_quota: AntigravityQuotaState::loading(),
             antigravity_quota_rx,
             antigravity_usage: None,
@@ -449,12 +425,6 @@ impl MonitorApp {
         }
         while let Ok(token_usage) = self.token_rx.try_recv() {
             self.token_usage = Some(token_usage);
-        }
-        while let Ok(claude_quota) = self.claude_quota_rx.try_recv() {
-            self.claude_quota = claude_quota;
-        }
-        while let Ok(claude_tokens) = self.claude_tokens_rx.try_recv() {
-            self.claude_tokens = Some(claude_tokens);
         }
         while let Ok(antigravity_quota) = self.antigravity_quota_rx.try_recv() {
             self.antigravity_quota = antigravity_quota;
@@ -912,15 +882,6 @@ impl eframe::App for MonitorApp {
                                 self.toggle_codex_details();
                             }
                         }
-                        Assistant::Claude => {
-                            draw_claude_usage_card(
-                                ui,
-                                &self.claude_quota,
-                                self.claude_tokens.as_ref(),
-                                language,
-                                palette,
-                            );
-                        }
                         Assistant::Antigravity => {
                             if let Some(action) = draw_antigravity_usage_card(
                                 ui,
@@ -947,14 +908,12 @@ impl eframe::App for MonitorApp {
                     let details_open = match assistant {
                         Assistant::Codex => self.codex_details_open,
                         Assistant::Antigravity => self.antigravity_details_open,
-                        Assistant::Claude => false,
                     };
                     if draw_compact_card(
                         ui,
                         &self.snapshot,
                         assistant,
                         &self.codex_usage,
-                        &self.claude_quota,
                         &self.antigravity_quota,
                         self.antigravity_usage.as_ref(),
                         details_open,
@@ -964,7 +923,6 @@ impl eframe::App for MonitorApp {
                         match assistant {
                             Assistant::Codex => self.toggle_codex_details(),
                             Assistant::Antigravity => self.toggle_antigravity_details(),
-                            Assistant::Claude => {}
                         }
                     }
                 }
@@ -1515,34 +1473,6 @@ fn start_token_usage_sampler() -> Receiver<TokenUsageState> {
     rx
 }
 
-fn start_claude_usage_sampler() -> Receiver<TokenUsageState> {
-    let (tx, rx) = mpsc::channel();
-    thread::spawn(move || {
-        let mut sampler = ClaudeUsageSampler::from_env();
-        loop {
-            if tx.send(sampler.sample(unix_now_seconds())).is_err() {
-                break;
-            }
-            thread::sleep(Duration::from_secs(5));
-        }
-    });
-    rx
-}
-
-fn start_claude_quota_poller() -> Receiver<ClaudeQuotaState> {
-    let (tx, rx) = mpsc::channel();
-    thread::spawn(move || {
-        let mut poller = ClaudeQuotaPoller::default();
-        loop {
-            if tx.send(poller.refresh()).is_err() {
-                break;
-            }
-            thread::sleep(poller.next_delay());
-        }
-    });
-    rx
-}
-
 fn start_codex_usage_sampler(
     auto_reset_enabled: bool,
 ) -> (Sender<CodexControl>, Receiver<CodexUsageState>) {
@@ -1829,7 +1759,6 @@ fn draw_compact_card(
     snapshot: &Snapshot,
     assistant: Assistant,
     state: &CodexUsageState,
-    claude_quota: &ClaudeQuotaState,
     antigravity_quota: &AntigravityQuotaState,
     antigravity_usage: Option<&AntigravityLocalUsage>,
     details_open: bool,
@@ -1891,53 +1820,6 @@ fn draw_compact_card(
         },
         palette,
     );
-    if assistant == Assistant::Claude {
-        let bucket = claude_quota.content.as_ref().map(|quota| &quota.bucket);
-        draw_compact_metric(
-            &painter,
-            codex_rect,
-            CompactMetricDisplay {
-                title: "Claude",
-                value: match (bucket, language) {
-                    (Some(bucket), Language::Japanese) => {
-                        format!("5h {}残", bucket.five_hour.remaining_text())
-                    }
-                    (Some(bucket), Language::English) => {
-                        format!("5h {} left", bucket.five_hour.remaining_text())
-                    }
-                    (None, _) => localized_status(claude_quota.status, language).to_owned(),
-                },
-                detail: match (bucket, language, claude_quota.status) {
-                    (Some(bucket), Language::Japanese, CodexUsageStatus::Ready) => {
-                        format!("週{}", bucket.weekly.remaining_text())
-                    }
-                    (Some(bucket), Language::English, CodexUsageStatus::Ready) => {
-                        format!("W{}", bucket.weekly.remaining_text())
-                    }
-                    (Some(bucket), Language::Japanese, _) => {
-                        format!("週{} 前回値", bucket.weekly.remaining_text())
-                    }
-                    (Some(bucket), Language::English, _) => {
-                        format!("W{} old", bucket.weekly.remaining_text())
-                    }
-                    (None, Language::Japanese, _) => "使用量 --".to_owned(),
-                    (None, Language::English, _) => "Usage --".to_owned(),
-                },
-                percent: bucket
-                    .and_then(|bucket| {
-                        bucket
-                            .five_hour
-                            .remaining_percent
-                            .or(bucket.weekly.remaining_percent)
-                    })
-                    .map(f32::from)
-                    .unwrap_or(0.0),
-                accent: status_color(claude_quota.status, palette),
-            },
-            palette,
-        );
-        return false;
-    }
 
     if assistant == Assistant::Antigravity {
         let bucket = antigravity_quota
@@ -2226,13 +2108,7 @@ fn draw_codex_usage_content(
             Some(palette.codex_accent),
             palette,
         );
-        draw_token_usage_section(
-            &mut columns[1],
-            token_usage,
-            TokenSection::CodexHour,
-            language,
-            palette,
-        );
+        draw_token_usage_section(&mut columns[1], token_usage, language, palette);
     });
 }
 
@@ -2245,49 +2121,19 @@ fn abbreviated_tokens(tokens: u64) -> String {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum TokenSection {
-    CodexHour,
-    ClaudeHour,
-}
-
-impl TokenSection {
-    fn title(self, language: Language) -> &'static str {
-        match (self, language) {
-            (_, Language::Japanese) => "トークン · 直近1時間",
-            (_, Language::English) => "Tokens · last hour",
-        }
-    }
-
-    fn tooltip(self, language: Language) -> &'static str {
-        match (self, language) {
-            (Self::CodexHour, Language::Japanese) => {
-                "このMacに保存されたCodex記録の直近60分。5秒ごとに集計します。\n合計 = 入力 + 出力。キャッシュは入力の内訳で、割合はキャッシュ入力 ÷ 全入力です（リクエスト単位のヒット率ではありません）。推論は出力に含まれます。\n記録時刻で集計するため、処理途中の使用量や他の端末・クラウドの使用量は含まれない場合があります。利用枠の消費率とは異なります。\n「一部集計」は読めない記録などがあり、集計が不完全な状態です。"
-            }
-            (Self::CodexHour, Language::English) => {
-                "Last 60 minutes of Codex records stored on this Mac, refreshed every 5 seconds.\nTotal = input + output. Cached tokens are part of input; the percentage is cached input / all input, not a request-level hit rate. Reasoning is part of output.\nUses record timestamps; in-flight, other-device and cloud usage may be absent. This is not quota consumption.\nPartial means some records could not be counted completely."
-            }
-            (Self::ClaudeHour, Language::Japanese) => {
-                "このMacに保存されたClaude Code記録（ターミナルとデスクトップアプリのCodeタブ）の直近60分。5秒ごとに集計します。\n合計 = 入力 + 出力。入力にはキャッシュ読込と書込を含み、割合はキャッシュ読込 ÷ 全入力です。「書込」はキャッシュ作成分です。\nclaude.ai やアプリの通常チャット、他の端末の使用量は含まれません。残りの利用枠や消費率ではありません。\n「一部集計」は読めない記録などがあり、集計が不完全な状態です。"
-            }
-            (Self::ClaudeHour, Language::English) => {
-                "Last 60 minutes of Claude Code records stored on this Mac (terminal and the desktop app's Code tab), refreshed every 5 seconds.\nTotal = input + output. Input includes cache reads and writes; the percentage is cache reads / all input. \"Write\" is cache creation.\nclaude.ai and regular app chats and other devices are not included. This is not remaining quota or quota consumption.\nPartial means some records could not be counted completely."
-            }
-        }
-    }
-}
-
 fn draw_token_usage_section(
     ui: &mut egui::Ui,
     state: Option<&TokenUsageState>,
-    section: TokenSection,
     language: Language,
     palette: Palette,
 ) {
     let (rect, response) =
         ui.allocate_exact_size(Vec2::new(ui.available_width(), 106.0), Sense::hover());
     let painter = ui.painter_at(rect);
-    let title = section.title(language);
+    let title = match language {
+        Language::Japanese => "トークン · 直近1時間",
+        Language::English => "Tokens · last hour",
+    };
     painter.text(
         rect.left_top(),
         Align2::LEFT_TOP,
@@ -2318,28 +2164,22 @@ fn draw_token_usage_section(
         let output = abbreviated_tokens(t.output);
         let cached = abbreviated_tokens(t.cached_input);
         let partial = state.is_some_and(|s| s.partial);
-        let cache_write = state.and_then(|s| s.cache_write).map(abbreviated_tokens);
-        let place = match (partial, language) {
+        let note = match (partial, language) {
             (false, Language::Japanese) => "このMac",
             (true, Language::Japanese) => "このMac · 一部集計",
             (false, Language::English) => "This Mac",
             (true, Language::English) => "This Mac · partial",
         };
-        let note = match (cache_write, language) {
-            (Some(write), Language::Japanese) => format!("書込 {write} · {place}"),
-            (Some(write), Language::English) => format!("Write {write} · {place}"),
-            (None, _) => place.to_owned(),
-        };
         match language {
             Language::Japanese => (
                 format!("入力 {input} / 出力 {output}"),
                 format!("キャッシュ {cached} · {hit}"),
-                note,
+                note.to_owned(),
             ),
             Language::English => (
                 format!("In {input} / Out {output}"),
                 format!("Cached {cached} · {hit}"),
-                note,
+                note.to_owned(),
             ),
         }
     } else {
@@ -2372,122 +2212,13 @@ fn draw_token_usage_section(
             color,
         );
     }
-    response.on_hover_text(section.tooltip(language));
-}
-
-fn draw_claude_usage_card(
-    ui: &mut egui::Ui,
-    quota: &ClaudeQuotaState,
-    tokens: Option<&TokenUsageState>,
-    language: Language,
-    palette: Palette,
-) {
-    let available_width = ui.available_width();
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(available_width, 194.0), Sense::hover());
-    let painter = ui.painter_at(rect);
-
-    painter.rect_filled(rect, 12.0, palette.card_bg);
-    painter.rect_stroke(
-        rect,
-        12.0,
-        Stroke::new(1.0_f32, palette.card_stroke),
-        StrokeKind::Inside,
-    );
-
-    let inner = rect.shrink2(Vec2::new(15.0, 12.0));
-    painter.text(
-        inner.left_top(),
-        Align2::LEFT_TOP,
-        match language {
-            Language::Japanese => "Claude 使用量",
-            Language::English => "Claude usage",
-        },
-        FontId::proportional(14.0),
-        palette.text_main,
-    );
-    painter.text(
-        Pos2::new(inner.right(), inner.top() + 1.0),
-        Align2::RIGHT_TOP,
-        localized_status(quota.status, language),
-        FontId::proportional(10.0),
-        status_color(quota.status, palette),
-    );
-
-    let footer_height = 26.0;
-    let footer_rect = Rect::from_min_max(
-        Pos2::new(inner.left(), inner.bottom() - footer_height),
-        inner.right_bottom(),
-    );
-    let content_rect = Rect::from_min_max(
-        Pos2::new(inner.left(), inner.top() + 31.0),
-        Pos2::new(inner.right(), footer_rect.top() - 7.0),
-    );
-
-    let bucket = quota
-        .content
-        .as_ref()
-        .map(|content| content.bucket_at(unix_now_seconds()));
-    ui.scope_builder(egui::UiBuilder::new().max_rect(content_rect), |ui| {
-        ui.set_clip_rect(content_rect);
-        ui.set_width(content_rect.width());
-        ui.columns(2, |columns| {
-            draw_quota_section(
-                &mut columns[0],
-                bucket.as_ref(),
-                "Claude",
-                Some(match language {
-                    Language::Japanese => "未取得",
-                    Language::English => "Unavailable",
-                }),
-                language,
-                (quota.status == CodexUsageStatus::Ready).then_some(palette.claude_accent),
-                palette,
-            );
-            draw_token_usage_section(
-                &mut columns[1],
-                tokens,
-                TokenSection::ClaudeHour,
-                language,
-                palette,
-            );
-        });
-    });
-
-    // Laying out the footer in its own scope also returns the parent cursor to
-    // the card's bottom edge after the content scope moved it upward.
-    ui.scope_builder(egui::UiBuilder::new().max_rect(footer_rect), |ui| {
-        ui.set_clip_rect(footer_rect);
-        ui.set_width(footer_rect.width());
-        ui.horizontal_centered(|ui| {
-            ui.spacing_mut().item_spacing.x = 7.0;
-            ui.label(
-                RichText::new(last_updated_text(
-                    quota.content.as_ref().map(|content| content.fetched_at),
-                    language,
-                ))
-                .size(10.5)
-                .color(if quota.status == CodexUsageStatus::Ready {
-                    palette.text_muted
-                } else {
-                    status_color(quota.status, palette)
-                }),
-            )
-            .on_hover_text(match language {
-                Language::Japanese => {
-                    "Claude Codeがキーチェーンに保存したログイン情報で、非公開の利用状況APIから5時間枠と週枠を3分ごとに取得します。\nこのアプリはログイン情報を更新・保存しません。デスクトップアプリ内のClaude Codeはこれを更新しないため、期限切れのときは裏でターミナル版の claude（~/.local/bin/claude）を実行して更新させます。取得できない間の値は薄く表示します。"
-                }
-                Language::English => {
-                    "Fetched every 3 minutes from an undocumented usage API with the sign-in Claude Code keeps in the keychain.\nThis app never refreshes or stores the sign-in. Claude Code inside the desktop app does not renew it either, so when it has expired, the terminal claude (~/.local/bin/claude) is run in the background to renew it. Values fade while they cannot be fetched."
-                }
-            });
-            if let Some(error) = &quota.error {
-                ui.label(
-                    RichText::new(claude_quota_error_text(error, language))
-                        .size(10.5)
-                        .color(status_color(quota.status, palette)),
-                );
-            }
-        });
+    response.on_hover_text(match language {
+        Language::Japanese => {
+            "このMacに保存されたCodex記録の直近60分。5秒ごとに集計します。\n合計 = 入力 + 出力。キャッシュは入力の内訳で、割合はキャッシュ入力 ÷ 全入力です（リクエスト単位のヒット率ではありません）。推論は出力に含まれます。\n記録時刻で集計するため、処理途中の使用量や他の端末・クラウドの使用量は含まれない場合があります。利用枠の消費率とは異なります。\n「一部集計」は読めない記録などがあり、集計が不完全な状態です。"
+        }
+        Language::English => {
+            "Last 60 minutes of Codex records stored on this Mac, refreshed every 5 seconds.\nTotal = input + output. Cached tokens are part of input; the percentage is cached input / all input, not a request-level hit rate. Reasoning is part of output.\nUses record timestamps; in-flight, other-device and cloud usage may be absent. This is not quota consumption.\nPartial means some records could not be counted completely."
+        }
     });
 }
 
@@ -2799,24 +2530,6 @@ fn antigravity_details_toggle_tooltip(details_open: bool, language: Language) ->
     }
 }
 
-fn claude_quota_error_text(error: &ClaudeQuotaError, language: Language) -> String {
-    match (error, language) {
-        (ClaudeQuotaError::SignedOut, Language::Japanese) => "Claude Code未ログイン".to_owned(),
-        (ClaudeQuotaError::SignedOut, Language::English) => "Claude Code signed out".to_owned(),
-        (ClaudeQuotaError::TokenExpired, Language::Japanese) => {
-            "ログイン期限切れ · 自動更新を待機".to_owned()
-        }
-        (ClaudeQuotaError::TokenExpired, Language::English) => {
-            "Sign-in expired · renewing".to_owned()
-        }
-        (ClaudeQuotaError::Rejected, Language::Japanese) => "認証を拒否されました".to_owned(),
-        (ClaudeQuotaError::Rejected, Language::English) => "Sign-in rejected".to_owned(),
-        (ClaudeQuotaError::RateLimited, Language::Japanese) => "取得制限中 · 後で再試行".to_owned(),
-        (ClaudeQuotaError::RateLimited, Language::English) => "Rate limited · retrying".to_owned(),
-        (ClaudeQuotaError::Failed(detail), _) => compact_text(detail, 28),
-    }
-}
-
 fn draw_assistant_switch(
     ui: &mut egui::Ui,
     choice: &mut AssistantChoice,
@@ -2841,10 +2554,10 @@ fn draw_assistant_switch(
                     },
                     match language {
                         Language::Japanese => {
-                            "前面のアプリ（ChatGPT/Codex・Claude・Antigravity）に合わせて切り替えます。\nターミナルなど他のアプリが前面のときは直前の表示を保ちます。"
+                            "前面のアプリ（ChatGPT/Codex・Antigravity）に合わせて切り替えます。\nターミナルなど他のアプリが前面のときは直前の表示を保ちます。"
                         }
                         Language::English => {
-                            "Follows the frontmost app (ChatGPT/Codex, Claude, or Antigravity).\nKeeps the previous view while another app, such as a terminal, is in front."
+                            "Follows the frontmost app (ChatGPT/Codex or Antigravity).\nKeeps the previous view while another app, such as a terminal, is in front."
                         }
                     },
                 ),
@@ -2854,14 +2567,6 @@ fn draw_assistant_switch(
                     match language {
                         Language::Japanese => "Codex の表示に固定します",
                         Language::English => "Always show Codex",
-                    },
-                ),
-                (
-                    AssistantChoice::Claude,
-                    "Claude",
-                    match language {
-                        Language::Japanese => "Claude の表示に固定します",
-                        Language::English => "Always show Claude",
                     },
                 ),
                 (
@@ -2878,7 +2583,6 @@ fn draw_assistant_switch(
             }
             let (name, color) = match shown {
                 Assistant::Codex => ("Codex", palette.codex_accent),
-                Assistant::Claude => ("Claude", palette.claude_accent),
                 Assistant::Antigravity => ("AGY", palette.antigravity_accent),
             };
             ui.label(
@@ -4798,14 +4502,24 @@ mod preference_tests {
             theme: ThemeChoice::Dark,
             font_size_points: 21,
             auto_reset: true,
-            assistant: AssistantChoice::Claude,
+            assistant: AssistantChoice::Antigravity,
         };
         let json = serde_json::to_string(&preferences).expect("serialize preferences");
         assert_eq!(
             json,
-            r#"{"language":"en","theme":"dark","font_size_points":21,"auto_reset":true,"assistant":"claude"}"#
+            r#"{"language":"en","theme":"dark","font_size_points":21,"auto_reset":true,"assistant":"antigravity"}"#
         );
         assert_eq!(UiPreferences::from_json(&json), Some(preferences));
+        assert_eq!(
+            UiPreferences::from_json(r#"{"language":"en","theme":"dark","assistant":"claude"}"#),
+            Some(UiPreferences {
+                language: LanguageChoice::En,
+                theme: ThemeChoice::Dark,
+                font_size_points: UI_FONT_SIZE_DEFAULT_POINTS,
+                auto_reset: false,
+                assistant: AssistantChoice::Auto,
+            })
+        );
         assert_eq!(
             UiPreferences::from_json(r#"{"language":"en","theme":"dark"}"#),
             Some(UiPreferences {
@@ -4836,16 +4550,12 @@ mod preference_tests {
     #[test]
     fn assistant_choice_follows_detection_only_in_auto_mode() {
         assert_eq!(
-            AssistantChoice::Auto.resolve(Assistant::Claude),
-            Assistant::Claude
-        );
-        assert_eq!(
-            AssistantChoice::Codex.resolve(Assistant::Claude),
+            AssistantChoice::Auto.resolve(Assistant::Codex),
             Assistant::Codex
         );
         assert_eq!(
-            AssistantChoice::Claude.resolve(Assistant::Codex),
-            Assistant::Claude
+            AssistantChoice::Codex.resolve(Assistant::Antigravity),
+            Assistant::Codex
         );
         assert_eq!(
             AssistantChoice::Auto.resolve(Assistant::Antigravity),
@@ -4871,10 +4581,6 @@ mod preference_tests {
         assert_eq!(
             details_open_for_assistant(Assistant::Antigravity, true, true),
             (false, true)
-        );
-        assert_eq!(
-            details_open_for_assistant(Assistant::Claude, true, true),
-            (false, false)
         );
         assert_eq!(
             details_open_for_assistant(Assistant::Antigravity, false, false),
